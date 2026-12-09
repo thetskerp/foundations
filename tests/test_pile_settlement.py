@@ -71,6 +71,10 @@ class PileGroupSettlementTests(unittest.TestCase):
                              external_load_ii_kn=D(12000))
         self.assertEqual(result.pile_count, 6)
         self.assertEqual(result.pile_tip_depth_m, D(13))
+        with self.assertRaisesRegex(PileSettlementInputError, "ξ вне таблицы 5.8"):
+            calculation(pile_positions_m=six, pile_length_m=D(12),
+                        excavation_width_m=D(4), excavation_length_m=D(5),
+                        external_load_ii_kn=D(12000))
         with self.assertRaisesRegex(PileSettlementInputError, "≤12"):
             calculation(pile_positions_m=six, pile_length_m=D(13))
 
