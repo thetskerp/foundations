@@ -286,7 +286,10 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
         "layout": [{"id": i, "x_m": x, "y_m": y} for i, (x, y) in enumerate(points, 1)],
         "loads": loads, "iterations": trace,
         "checks": {"settlement": {"status": "not_checked"},
-                   "horizontal": {"status": "not_checked" if any(case["T_I_kn"] or case["T_II_kn"] for case in loads) else "not_required"},
+                   "horizontal": {"status": "not_checked" if any(
+                       case[field] for case in loads
+                       for field in ("T_I_kn", "T_II_kn", "M_I_knm", "M_II_knm")
+                   ) else "not_required"},
                    "cap_strength": {"status": "not_checked"},
                    "pile_material": {"status": "not_checked", "reason": "Нет класса бетона, армирования и характеристик сваи для проверки по материалу"},
                    "special_soils": {"status": "not_checked", "reason": "Применимость расчётов для особых грунтов не установлена"},

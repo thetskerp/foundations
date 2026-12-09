@@ -52,6 +52,7 @@ class PileDesignTests(unittest.TestCase):
     def test_moment_uses_each_pile_coordinate_and_all_combinations(self):
         result = design_pile_group(self.project, self.catalog, 3, self.loads(1000, 100))
         self.assertTrue(all(case["axial_ok"] for case in result["loads"]))
+        self.assertEqual(result["checks"]["horizontal"]["status"], "not_checked")
         self.assertGreater(float(result["loads"][0]["max_N_kn"]), float(result["loads"][0]["min_N_kn"]))
         self.assertEqual(sum(Decimal(force["N_kn"]) for force in result["loads"][0]["pile_forces"]),
                          Decimal(result["loads"][0]["N_total_I_kn"]))
