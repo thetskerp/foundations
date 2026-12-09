@@ -159,7 +159,7 @@ class MainWindow(QMainWindow):
         shallow = self._tree("Мелкое заложение", calc, group=True)
         self._add_page("Исходные параметры", self._foundations_page(), shallow)
         self._add_page("Предварительный подбор", self._preliminary_page(), shallow)
-        self._add_page("Расчёт R и осадки", self._calculation_page(), shallow, scroll=False)
+        self._add_page("Расчёт R и осадки", self._calculation_page(), shallow)
         self._add_page("Свайные фундаменты", self._pile_page(), calc)
         self._add_page("Сводные результаты", self._summary_page())
         self._add_page("Отчёты", self._reports_page(), scroll=True)
@@ -811,12 +811,6 @@ class MainWindow(QMainWindow):
 
     def _calculation_page(self) -> QWidget:
         page, layout = self._page("Расчёт R, давлений и осадки")
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QWidget()
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-        layout = QVBoxLayout(content)
         note = QLabel(
             "Программа автоматически находит грунт под подошвой и вычисляет коэффициенты формулы R. "
             "Пользователь задаёт только признаки, которых нет в таблицах: конструктивную схему, происхождение φII и cII, "
