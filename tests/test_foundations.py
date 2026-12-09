@@ -1,6 +1,7 @@
 import tempfile
 import json
 import unittest
+from contextlib import ExitStack, closing
 from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
@@ -289,7 +290,7 @@ class ResistanceTests(unittest.TestCase):
         self.assertLessEqual(result.pressure.mean.value, 400)
 
     def test_complete_shallow_run_and_snapshot(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as opened_files:
             catalog = Catalog(Path(directory) / "catalog.sqlite")
             install_pilot_catalog(catalog)
             project = Project("Расчёт", scheme_number=18, scheme_variant="even", selected_soils=[29],
@@ -355,7 +356,7 @@ class ResistanceTests(unittest.TestCase):
             export_excel(restored, xlsx)
             from openpyxl import load_workbook
             from docx import Document
-            workbook = load_workbook(xlsx, read_only=True)
+            workbook = opened_files.enter_context(closing(load_workbook(xlsx, read_only=True)))
             self.assertEqual(workbook.sheetnames, ["01 Результат", "02 Исходные данные", "03 Грунты", "04 Расчёт R", "05 Осадка", "06 Примечания"])
             self.assertAlmostEqual(workbook["01 Результат"]["B8"].value, float(result.resistance.value))
             self.assertLessEqual(workbook["03 Грунты"].max_column, 5)
@@ -383,7 +384,7 @@ class ResistanceTests(unittest.TestCase):
             brief_xlsx = Path(directory) / "input-only.xlsx"
             export_word(restored, brief_docx, preset="custom")
             export_excel(restored, brief_xlsx, preset="custom")
-            brief_book = load_workbook(brief_xlsx, read_only=True)
+            brief_book = opened_files.enter_context(closing(load_workbook(brief_xlsx, read_only=True)))
             self.assertEqual(brief_book["01 Результат"]["B8"].value, "—")
             self.assertNotIn("04 Расчёт R", brief_book.sheetnames)
             self.assertNotIn("Результаты", "\n".join(p.text for p in Document(brief_docx).paragraphs))
