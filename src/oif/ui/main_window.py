@@ -152,7 +152,7 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
         inputs = self._tree("Исходные данные", group=True)
-        self._add_page("Объект и профиль", self._project_page(), inputs)
+        self._add_page("Объект и профиль", self._project_page(), inputs, scroll=True)
         self._add_page("Грунты, разрез и УГВ", self._ground_conditions_page(), inputs)
         self._add_page("Схема и нагрузки", self._scheme_page(), inputs, scroll=True)
         calc = self._tree("Расчёты", group=True)
