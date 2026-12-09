@@ -55,6 +55,8 @@ def preliminary_for_foundation(project: Project, catalog: Catalog, foundation_nu
     if len(matching) != 1:
         return PreliminaryResult(0, "", None, None, "Подошва не привязана однозначно к геологическому слою")
     soil_number = matching[0].soil_number
+    if soil_number == -1:
+        soil_number = int(project.calculation_settings.get("technogenic_replacement_soil_number", 0))
     soil = catalog.get("soil", str(soil_number))
     if soil is None:
         return PreliminaryResult(soil_number, "", None, None, "Грунт под подошвой отсутствует в справочнике")

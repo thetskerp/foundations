@@ -43,6 +43,7 @@ class HcResult:
     mode: HcSearchMode
     points: tuple[HcPoint, ...]
     source: str
+    boundary_rule: str = "stress"
 
 
 def _stress_at(absolute_depth: Decimal, layers: list[StressLayer], groundwater_m: Decimal | None) -> Decimal:
@@ -88,8 +89,6 @@ def find_hc(*, profile: Profile, mode: HcSearchMode, kind: FoundationKind, width
     step = grid_step.to("m").value
     if b <= 0 or base < 0 or p <= 0 or step <= 0 or step > Decimal("0.4") * b:
         raise HcError("Некорректные входы или шаг больше 0,4b")
-    if weak_layer_selected and profile == Profile.LECTURE_HC_02:
-        raise HcError("Особое правило слабого слоя применяется только к варианту Hc по СП; учебный вариант уже использует 0,2σzg")
     if kind == FoundationKind.PAD:
         if length is None:
             raise HcError("Не задана длина подошвы")
@@ -109,7 +108,12 @@ def find_hc(*, profile: Profile, mode: HcSearchMode, kind: FoundationKind, width
         candidates.add(z)
     if 0 < minimum < max_depth:
         candidates.add(minimum)
+    for layer in layers:
+        for boundary in (layer.top_m - base, layer.bottom_m - base):
+            if 0 < boundary < max_depth:
+                candidates.add(boundary)
     points: list[HcPoint] = []
+    weak_bottom: Decimal | None = None
     for z in sorted(candidates):
         xi = 2 * z / b
         a = alpha(xi, kind, eta=eta)
@@ -118,17 +122,41 @@ def find_hc(*, profile: Profile, mode: HcSearchMode, kind: FoundationKind, width
         ratio = sigma_zp / sigma_zg if sigma_zg > 0 else Decimal("Infinity")
         point = HcPoint(z, sigma_zp, sigma_zg, ratio)
         points.append(point)
+        if weak_bottom is not None and z >= weak_bottom:
+            depth = weak_bottom
+            rule = "weak_layer_bottom"
+            if sigma_zp <= threshold * sigma_zg and len(points) > 1:
+                previous = points[-2]
+                f0 = previous.sigma_zp_kpa - threshold * previous.sigma_zg_kpa
+                f1 = sigma_zp - threshold * sigma_zg
+                if f0 > 0 and f1 <= 0:
+                    crossing = previous.z_below_base_m + (z - previous.z_below_base_m) * f0 / (f0 - f1)
+                    if crossing < depth:
+                        depth, rule = crossing, "stress"
+            return HcResult(Quantity(depth, "m"), threshold, mode, tuple(points), source, rule)
         if z >= minimum and sigma_zp <= threshold * sigma_zg:
-            if weak_layer_selected and profile != Profile.LECTURE_HC_02 and threshold == Decimal("0.5"):
-                absolute_boundary = base + z
+            if profile != Profile.LECTURE_HC_02 and threshold == Decimal("0.5"):
+                stiff = [layer for layer in layers if layer.top_m >= base
+                         and layer.top_m - base <= z and layer.bottom_m - layer.top_m >= 3
+                         and layer.modulus is not None and layer.modulus.to("MPa").value > 100]
+                if stiff:
+                    top = min(layer.top_m - base for layer in stiff)
+                    return HcResult(Quantity(top, "m"), threshold, mode, tuple(points), source + "; кровля слоя E>100 МПа", "stiff_layer_top")
+                crossing = z
+                if len(points) > 1:
+                    previous = points[-2]
+                    f0 = previous.sigma_zp_kpa - threshold * previous.sigma_zg_kpa
+                    f1 = sigma_zp - threshold * sigma_zg
+                    if f0 > 0 and f1 <= 0 and f0 != f1:
+                        crossing = previous.z_below_base_m + (z - previous.z_below_base_m) * f0 / (f0 - f1)
+                absolute_boundary = base + crossing
                 weak = [layer for layer in layers if layer.top_m <= absolute_boundary <= layer.bottom_m
                         and layer.modulus is not None and layer.modulus.to("MPa").value <= 7]
-                if not weak:
-                    raise HcError("Выбран слабый слой, но у границы Hc нет слоя с E≤7 МПа")
-                minimum = max(minimum, max(layer.bottom_m - base for layer in weak))
-                threshold = Decimal("0.2")
-                source += "; слабый слой E≤7 МПа, продолжение до 0,2σzg"
-                continue
+                if weak:
+                    weak_bottom = max(layer.bottom_m - base for layer in weak)
+                    threshold = Decimal("0.2")
+                    source += "; слой E≤7 МПа: минимум из подошвы слоя и границы 0,2σzg"
+                    continue
             if mode == HcSearchMode.FIRST_GRID_POINT or len(points) == 1:
                 depth = z
             else:

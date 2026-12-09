@@ -162,7 +162,7 @@ class FoundationInput:
 class Project:
     name: str
     profile_name: str = "Основной"
-    profile: Profile = Profile.LECTURE_HC_02
+    profile: Profile = Profile.SP_HC_05_LECTURE_SETTLEMENT
     id: str = field(default_factory=lambda: str(uuid4()))
     scheme_number: int | None = None
     scheme_variant: str | None = None

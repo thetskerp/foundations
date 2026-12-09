@@ -23,7 +23,7 @@ oif-desktop = "oif.ui.main_window:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"oif" = ["data/*.json", "data/schemes/*.png"]
+"oif" = ["data/*.json", "data/schemes/*.png", "data/geology/*.png"]
 "oif.standards" = ["data/*.json"]
 
 [tool.pytest.ini_options]

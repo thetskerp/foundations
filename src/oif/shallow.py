@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .catalog import Catalog
-from .domain import FoundationKind, Project
+from .domain import FoundationKind, GeologyLayer, Project
 from .hc import HcResult, HcSearchMode, StressLayer, find_hc, geostatic_stress
 from .settlement import SettlementResult, SettlementSoilLayer, calculate_settlement
 from .soil_properties import calculate_soil_properties
@@ -70,7 +70,7 @@ class ShallowResult:
             "net_pressure": q(self.net_pressure),
             "mean_pressure_ok": self.mean_pressure_ok,
             "working_conditions": {"gamma_c1": str(self.working_conditions.gamma_c1), "gamma_c2": str(self.working_conditions.gamma_c2), "category": self.working_conditions.category},
-            "hc": None if self.hc is None else {"depth": q(self.hc.depth), "threshold": str(self.hc.threshold), "mode": self.hc.mode.value, "points": [{"z_m": str(p.z_below_base_m), "sigma_zp_kpa": str(p.sigma_zp_kpa), "sigma_zg_kpa": str(p.sigma_zg_kpa)} for p in self.hc.points]},
+            "hc": None if self.hc is None else {"depth": q(self.hc.depth), "threshold": str(self.hc.threshold), "boundary_rule": self.hc.boundary_rule, "mode": self.hc.mode.value, "points": [{"z_m": str(p.z_below_base_m), "sigma_zp_kpa": str(p.sigma_zp_kpa), "sigma_zg_kpa": str(p.sigma_zg_kpa)} for p in self.hc.points]},
             "settlement": None if self.settlement is None else {
                 "total": q(self.settlement.total),
                 "layers": [{
@@ -145,7 +145,12 @@ class ShallowFoundationCalculator:
         load = self.catalog.get("load", key)
         if load is None:
             raise ShallowInputError(f"Нет сочетания нагрузок {key}")
-        layers = sorted(project.layers, key=lambda x: x.top_m)
+        replacement_number = int(project.calculation_settings.get("technogenic_replacement_soil_number", 0))
+        if replacement_number < 0:
+            raise ShallowInputError("Номер грунта для замены техногенного слоя должен быть неотрицательным")
+        has_technogenic = any(layer.soil_number == -1 for layer in project.layers)
+        layers = sorted((GeologyLayer(layer.id, replacement_number if layer.soil_number == -1 else layer.soil_number,
+                                      layer.top_m, layer.bottom_m) for layer in project.layers), key=lambda x: x.top_m)
         if not layers or layers[0].top_m != 0:
             raise ShallowInputError("Геология должна начинаться от поверхности")
         for left, right in zip(layers, layers[1:]):
@@ -159,7 +164,7 @@ class ShallowFoundationCalculator:
         stress_layers = []
         settlement_layers = []
         for layer in layers:
-            if layer.soil_number not in project.selected_soils:
+            if layer.soil_number not in project.selected_soils and not (has_technogenic and layer.soil_number == replacement_number):
                 raise ShallowInputError(f"Грунт №{layer.soil_number} в разрезе не включён в выбранные грунты")
             record = self.catalog.get("soil", str(layer.soil_number))
             if record is None:
@@ -191,12 +196,29 @@ class ShallowFoundationCalculator:
             stress_layers.append(StressLayer(layer.soil_number, layer.top_m, layer.bottom_m, gamma, submerged, modulus))
             if modulus is not None:
                 settlement_layers.append(SettlementSoilLayer(layer.soil_number, layer.top_m, layer.bottom_m, modulus))
-        data = soil_records[base_layers[0].soil_number]["data"]
+        data = dict(soil_records[base_layers[0].soil_number]["data"])
         if data.get("material_class") == "rock":
             raise ShallowInputError(
                 f"Подошва находится на скальном грунте №{base_layers[0].soil_number}. "
                 "Формула (5.7) для дисперсных грунтов здесь неприменима; нужен отдельный расчёт по скальному основанию."
             )
+        if data.get("c_ii_kpa") is None and data.get("service_role") == "replacement_for_technogenic_top_layer":
+            void_ratio = calculate_soil_properties(data, project.unit_conversions).void_ratio
+            if not Decimal("0.45") <= void_ratio <= Decimal("0.65"):
+                raise ShallowInputError("Для песка-замены e вне диапазона сцепления таблицы А.1 СП 22; требуются испытания")
+            nodes = ((Decimal("0.45"), Decimal(6)), (Decimal("0.55"), Decimal(4)),
+                     (Decimal("0.65"), Decimal(2)))
+            for (e0, c0), (e1, c1) in zip(nodes, nodes[1:]):
+                if e0 <= void_ratio <= e1:
+                    data["c_ii_kpa"] = str(c0 + (void_ratio - e0) * (c1 - c0) / (e1 - e0))
+                    break
+            data["c_ii_source"] = (
+                f"СП 22.13330.2016, таблица А.1; интерполяция cn по e={void_ratio:.5f}; "
+                "γg(c)=1 для II группы. Применимость таблицы предполагает подтверждение "
+                "минералогического состава песка по п. А.2"
+            )
+            soil_calculations[str(base_layers[0].soil_number)]["derived"]["c_ii_kpa"] = data["c_ii_kpa"]
+            soil_calculations[str(base_layers[0].soil_number)]["derived"]["c_ii_source"] = data["c_ii_source"]
         if data.get("c_ii_kpa") is None:
             raise ShallowInputError(
                 f"Для грунта №{base_layers[0].soil_number} отсутствует расчётное удельное сцепление (cII); ноль не подставляется"
@@ -228,17 +250,18 @@ class ShallowFoundationCalculator:
                 floor_unit_weight=options.basement_floor_unit_weight, gamma_above=gamma_above)
         else:
             d1, db = foundation.depth, Quantity.of(0, "m")
+        cohesion_from_appendix = bool(data.get("c_ii_source"))
+        k = Decimal("1.1") if cohesion_from_appendix or not options.strength_from_tests else Decimal(1)
         r = resistance(ResistanceInputs(
             phi_ii=Quantity.of(data["phi_ii_deg"], "deg"), cohesion_ii=Quantity.of(data["c_ii_kpa"], "kPa"),
             width=foundation.width, gamma_below=gamma_below, gamma_above=gamma_above,
             d1=d1, basement_depth=db,
             gamma_c1=conditions.gamma_c1, gamma_c2=conditions.gamma_c2,
-            k=Decimal(1) if options.strength_from_tests else Decimal("1.1")))
+            k=k))
         vertical_source = Quantity.from_dict(load["data"]["N"])
         vertical = vertical_source.to("kN", project.unit_conversions)
         moment = options.moment_at_base.to("kN*m", project.unit_conversions)
         m_gamma, m_q, m_c = m_coefficients(Quantity.of(data["phi_ii_deg"], "deg"))
-        k = Decimal(1) if options.strength_from_tests else Decimal("1.1")
         kz = Decimal(1) if b < 10 else Decimal(8) / b + Decimal("0.2")
         pressure = base_pressure(vertical, moment, foundation.width, foundation.length,
             foundation.depth, options.foundation_unit_weight, r, kind=foundation.kind)
@@ -247,6 +270,11 @@ class ShallowFoundationCalculator:
             f"Нагрузка в тс преобразована в кН по 1 тс = "
             f"{project.unit_conversions.tf_to_kn} кН (настройка проекта)"
         ]
+        if has_technogenic:
+            warnings.append(f"Техногенный слой (-1) заменён в расчёте грунтом №{replacement_number} по настройке проекта")
+        if cohesion_from_appendix:
+            warnings.append("cII принят по приложению А СП 22; коэффициент k=1,1 независимо от настройки испытаний")
+            warnings.append("Для cII песка-замены нужно подтвердить состав песка по п. А.2 СП 22; по исходной таблице он неизвестен")
         if options.gamma_below_base is None:
             warnings.append(f"γII ниже подошвы вычислен автоматически как средневзвешенный на глубине {averaging_depth} м по п. 5.6.10")
         else:
@@ -264,7 +292,7 @@ class ShallowFoundationCalculator:
             if record["data"].get("material_class") == "rock":
                 warnings.append(
                     f"Грунт №{number} — скальный; в табл. 1 заданы плотность и Rc, но не E. "
-                    "Он учитывается как граница разреза и не включается в сумму осадки."
+                    "При заходе Hc в скалу расчёт осадки требует E или отдельного обоснованного метода."
                 )
         if pressure.uplift:
             limit_symbol = "b" if foundation.kind == FoundationKind.STRIP else "l"
@@ -281,6 +309,14 @@ class ShallowFoundationCalculator:
                 pressure=net, base_depth=foundation.depth, layers=stress_layers,
                 groundwater_m=project.groundwater_m, grid_step=Quantity(b * options.hc_step_fraction, "m"),
                 weak_layer_selected=options.weak_layer_selected)
+            rock_in_hc = [layer.soil_number for layer in base_layers
+                          if soil_records[layer.soil_number]["data"].get("material_class") == "rock"
+                          and layer.top_m < d + hc_result.depth.value and layer.bottom_m > d]
+            if rock_in_hc:
+                raise ShallowInputError(
+                    f"Hc заходит в скальный грунт №{rock_in_hc[0]}, а модуль E для него в задании отсутствует; "
+                    "автоматический расчёт осадки невозможен"
+                )
             settlement = calculate_settlement(kind=foundation.kind, width=foundation.width,
                 length=foundation.length if foundation.kind == FoundationKind.PAD else None,
                 pressure=net, base_depth=foundation.depth, h_c=hc_result.depth,
@@ -310,13 +346,14 @@ class ShallowFoundationCalculator:
             {"moment_at_base": options.moment_at_base.as_dict(), "moment_basis": options.moment_basis,
              "foundation_unit_weight": options.foundation_unit_weight.as_dict(),
              "unit_conversions": project.unit_conversions.as_dict(),
+             "technogenic_replacement_soil_number": replacement_number if has_technogenic else None,
              "gamma_below_base": gamma_below.as_dict(),
              "gamma_below_base_mode": "вручную" if options.gamma_below_base is not None else "автоматически, средневзвешенное по п. 5.6.10",
              "gamma_below_averaging_depth": Quantity(averaging_depth, "m").as_dict(),
              "R_parameters": [
                  {"symbol": "γc1", "value": str(conditions.gamma_c1), "unit": "—", "source": f"таблица 5.4; {conditions.category}", "mode": "автоматически"},
                  {"symbol": "γc2", "value": str(conditions.gamma_c2), "unit": "—", "source": "таблица 5.4; схема здания и L/H", "mode": "автоматически"},
-                 {"symbol": "k", "value": str(k), "unit": "—", "source": "источник φII и cII", "mode": "по выбору пользователя"},
+                 {"symbol": "k", "value": str(k), "unit": "—", "source": "источник φII и cII", "mode": "автоматически по приложению А" if cohesion_from_appendix else "по выбору пользователя"},
                  {"symbol": "Mγ", "value": str(m_gamma), "unit": "—", "source": f"таблица 5.5 по φII={data['phi_ii_deg']}°", "mode": "автоматически"},
                  {"symbol": "Mq", "value": str(m_q), "unit": "—", "source": f"таблица 5.5 по φII={data['phi_ii_deg']}°", "mode": "автоматически"},
                  {"symbol": "Mc", "value": str(m_c), "unit": "—", "source": f"таблица 5.5 по φII={data['phi_ii_deg']}°", "mode": "автоматически"},
@@ -326,7 +363,7 @@ class ShallowFoundationCalculator:
                  {"symbol": "d1", "value": fmt(d1.value), "unit": "м", "source": "глубина подошвы или формула (5.8) при подвале", "mode": "автоматически"},
                  {"symbol": "γ′II", "value": fmt(gamma_above.value), "unit": "кН/м³", "source": "средневзвешенное выше подошвы", "mode": "автоматически"},
                  {"symbol": "db", "value": fmt(db.value), "unit": "м", "source": "глубина подвала, не более 2 м", "mode": "автоматически"},
-                 {"symbol": "cII", "value": str(data["c_ii_kpa"]), "unit": "кПа", "source": f"таблица грунтов, грунт №{base_layers[0].soil_number}", "mode": "автоматически"},
+                 {"symbol": "cII", "value": str(data["c_ii_kpa"]), "unit": "кПа", "source": data.get("c_ii_source") or f"таблица грунтов, грунт №{base_layers[0].soil_number}", "mode": "автоматически"},
              ],
              "strength_from_tests": options.strength_from_tests,
              "rigid_scheme": options.rigid_scheme,

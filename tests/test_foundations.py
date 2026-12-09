@@ -12,7 +12,7 @@ from oif.domain import FoundationInput, FoundationKind, GeologyLayer, Profile, P
 from oif.project_io import ProjectFormatError, input_fingerprint, load_project, project_workspace_paths, save_project
 from oif.seed import SOILS, SCHEMES, LOADS, install_pilot_catalog
 from oif.application import preliminary_for_foundation
-from oif.standards.r0 import R0SelectionError, preliminary_area, r0_for_clay, r0_from_soil_record
+from oif.standards.r0 import R0SelectionError, preliminary_area, r0_for_clay, r0_from_soil_record, select_r0
 from oif.standards.resistance import ResistanceInputs, base_pressure, basement_reduced_depth, m_coefficients, resistance
 from oif.standards.working_conditions import select_working_conditions, WorkingConditionsError
 from oif.standards.alpha import AlphaSelectionError, alpha
@@ -128,7 +128,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(catalog.get("soil", "104")["data"]["rc_mpa"], "10")
             self.assertEqual(catalog.get("soil", "105")["data"]["rc_mpa"], "12")
             service_sand = catalog.get("soil", "0")
-            self.assertEqual(service_sand["data"]["name"], "Песок")
+            self.assertEqual(service_sand["data"]["name"], "Песок мелкий")
             self.assertEqual(service_sand["data"]["reference_soil_number"], 62)
             self.assertEqual(service_sand["data"]["e_mpa"], "40")
             self.assertEqual(catalog.get("load", "8:odd:4:2")["data"]["N"]["value"], LOADS["8:odd:4:2"]["N"]["value"])
@@ -182,6 +182,27 @@ class PreliminaryTests(unittest.TestCase):
         self.assertEqual(r0_from_soil_record({"name": "Песок средней крупности"}, sand_density="medium").value, 400)
         with self.assertRaises(R0SelectionError):
             r0_from_soil_record({"name": "Песок"}, sand_density="dense", sand_moisture="low")
+
+    def test_service_sand_r0_is_explicit_assumption_other_sands_are_classified(self):
+        service = select_r0(SOILS[0])
+        self.assertEqual(service.value.value, Decimal("200"))
+        self.assertEqual(service.parameters["assumed_density"], "medium")
+        self.assertIn("не является автоматической классификацией", service.explanation)
+        self.assertGreater(Decimal(service.parameters["Sr"]), Decimal("0.8"))
+        old_project_service = dict(SOILS[0])
+        old_project_service.pop("sand_type")
+        old_project_service.pop("sand_density", None)
+        self.assertEqual(select_r0(old_project_service).value.value, Decimal("200"))
+
+        fine = select_r0(SOILS[67])
+        self.assertEqual(fine.value.value, Decimal("200"))
+        self.assertEqual(fine.parameters["density"], "medium")
+        self.assertEqual(fine.parameters["moisture"], "wet")
+
+        silty = select_r0(SOILS[81])
+        self.assertEqual(silty.value.value, Decimal("100"))
+        self.assertEqual(silty.parameters["density"], "medium")
+        self.assertEqual(silty.parameters["moisture"], "saturated")
         self.assertEqual(preliminary_area(Quantity.of(235, "tf"), Quantity.of(20, "tf/m2"),
                                           Quantity.of(2, "m"), Quantity.of(2, "tf/m3")).value, Decimal("14.6875"))
 
@@ -195,6 +216,14 @@ class PreliminaryTests(unittest.TestCase):
             self.assertEqual(result.load_key, "18:even:3:1")
             self.assertIsNotNone(result.area)
             self.assertGreater(result.area.value, 0)
+
+            project.selected_soils = [0]
+            project.layers = [GeologyLayer("replacement-sand", 0, Decimal(0), Decimal(3))]
+            sand_result = preliminary_for_foundation(
+                project, catalog, 3, mean_unit_weight=Quantity.of(24, "kN/m3")
+            )
+            self.assertEqual(sand_result.r0.value, Decimal("200"))
+            self.assertGreater(sand_result.area.value, 0)
 
 
 class ResistanceTests(unittest.TestCase):
@@ -274,6 +303,14 @@ class ResistanceTests(unittest.TestCase):
             result = ShallowFoundationCalculator(catalog).calculate(project, 3, options)
             self.assertGreater(result.resistance.value, 0)
             self.assertGreater(result.settlement.total.value, 0)
+            replacement_project = Project("Техногенный слой", scheme_number=18, scheme_variant="even",
+                selected_soils=[-1], foundations=list(project.foundations),
+                layers=[GeologyLayer("technogenic", -1, Decimal(0), Decimal(20))],
+                calculation_settings={"technogenic_replacement_soil_number": 0})
+            replacement = ShallowFoundationCalculator(catalog).calculate(replacement_project, 3, options)
+            self.assertEqual(replacement.inputs["technogenic_replacement_soil_number"], 0)
+            self.assertEqual(replacement.inputs["R_parameters"][2]["value"], "1.1")
+            self.assertGreater(Decimal(replacement.soil_calculations["0"]["derived"]["c_ii_kpa"]), 4)
             rounded_project = Project("Расчёт 10", scheme_number=18, scheme_variant="even", selected_soils=[29],
                 foundations=list(project.foundations), layers=list(project.layers),
                 unit_conversions=UnitConversions(tf_to_kn=Decimal(10)))
@@ -401,6 +438,7 @@ class SettlementTests(unittest.TestCase):
                          Decimal("0.8") * expected_alpha * Decimal(200) * Decimal("0.8") / Decimal(10000))
 
     def test_hc_profile_and_explicit_search_mode(self):
+        self.assertEqual(Project("Новый проект").profile, Profile.SP_HC_05_LECTURE_SETTLEMENT)
         args = dict(kind=FoundationKind.PAD, width=Quantity.of(2, "m"), length=Quantity.of(2, "m"), pressure=Quantity.of(200, "kPa"), base_depth=Quantity.of(1, "m"), layers=[StressLayer(29, Decimal(0), Decimal(20), Quantity.of(20, "kN/m3"))], groundwater_m=None, grid_step=Quantity.of("0.4", "m"))
         study = find_hc(profile=Profile.LECTURE_HC_02, mode=HcSearchMode.FIRST_GRID_POINT, **args)
         sp = find_hc(profile=Profile.SP_HC_05_LECTURE_SETTLEMENT, mode=HcSearchMode.FIRST_GRID_POINT, **args)
@@ -409,12 +447,28 @@ class SettlementTests(unittest.TestCase):
         self.assertLessEqual(crossing.depth.value, study.depth.value)
         self.assertEqual(study.threshold, Decimal("0.2"))
 
-    def test_weak_layer_requires_verified_modulus(self):
-        args = dict(profile=Profile.SP_HC_05_LECTURE_SETTLEMENT, mode=HcSearchMode.FIRST_GRID_POINT, kind=FoundationKind.PAD, width=Quantity.of(2, "m"), length=Quantity.of(2, "m"), pressure=Quantity.of(200, "kPa"), base_depth=Quantity.of(1, "m"), groundwater_m=None, grid_step=Quantity.of("0.4", "m"), weak_layer_selected=True)
-        with self.assertRaisesRegex(ValueError, "E≤7"):
-            find_hc(layers=[StressLayer(29, Decimal(0), Decimal(20), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa"))], **args)
+    def test_weak_layer_is_selected_from_modulus(self):
+        args = dict(profile=Profile.SP_HC_05_LECTURE_SETTLEMENT, mode=HcSearchMode.FIRST_GRID_POINT, kind=FoundationKind.PAD, width=Quantity.of(2, "m"), length=Quantity.of(2, "m"), pressure=Quantity.of(200, "kPa"), base_depth=Quantity.of(1, "m"), groundwater_m=None, grid_step=Quantity.of("0.4", "m"))
+        ordinary = find_hc(layers=[StressLayer(29, Decimal(0), Decimal(20), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa"))], **args)
+        self.assertEqual(ordinary.threshold, Decimal("0.5"))
         result = find_hc(layers=[StressLayer(29, Decimal(0), Decimal(3), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa")), StressLayer(40, Decimal(3), Decimal(5), Quantity.of(20, "kN/m3"), modulus=Quantity.of(5, "MPa")), StressLayer(81, Decimal(5), Decimal(20), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa"))], **args)
-        self.assertGreaterEqual(result.depth.value, Decimal(4))
+        self.assertEqual(result.depth.value, Decimal(4))
+
+    def test_hc_uses_02_crossing_inside_weak_layer_before_its_bottom(self):
+        layers = [
+            StressLayer(29, Decimal(0), Decimal("0.5"), Quantity.of(18, "kN/m3"), modulus=Quantity.of(20, "MPa")),
+            StressLayer(40, Decimal("0.5"), Decimal(1), Quantity.of(18, "kN/m3"), modulus=Quantity.of(5, "MPa")),
+            StressLayer(81, Decimal(1), Decimal(8), Quantity.of(18, "kN/m3"), modulus=Quantity.of(20, "MPa")),
+        ]
+        result = find_hc(
+            profile=Profile.SP_HC_05_LECTURE_SETTLEMENT, mode=HcSearchMode.LINEAR_CROSSING,
+            kind=FoundationKind.STRIP, width=Quantity.of(1, "m"), length=None,
+            pressure=Quantity.of("6.051344743", "kPa"), base_depth=Quantity.of(0, "m"),
+            layers=layers, groundwater_m=None, grid_step=Quantity.of("0.4", "m"),
+        )
+        self.assertEqual(result.boundary_rule, "stress")
+        self.assertGreater(result.depth.value, Decimal("0.8"))
+        self.assertLess(result.depth.value, Decimal(1))
         self.assertEqual(result.threshold, Decimal("0.2"))
 
 

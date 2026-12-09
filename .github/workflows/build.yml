@@ -1,34 +1,124 @@
-name: Build desktop application
+name: Build and release desktop apps
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'scripts/**'
-      - 'pyproject.toml'
-      - '.github/workflows/build.yml'
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: windows-2022
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x64
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install
-        run: python -m pip install -e ".[desktop]" pyinstaller
+      - name: Install build dependencies
+        run: python -m pip install -e ".[desktop,build]"
       - name: Test calculation core
         run: python -m unittest discover -s tests -v
-      - name: Package desktop application
-        run: python -m PyInstaller --noconfirm --onedir --windowed --name OIF-Foundations --collect-data oif --collect-data oif.standards scripts/oif_desktop_entry.py
-      - uses: actions/upload-artifact@v4
+      - name: Test desktop interface
+        run: python scripts/ui_smoke.py
+      - name: Build release archive
+        run: python scripts/build_release.py
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
         with:
-          name: OIF-Foundations-${{ matrix.os }}
-          path: dist/*
+          name: OIF-Foundations-${{ matrix.platform }}
+          path: |
+            release/*.zip
+            release/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Create tag and GitHub Release
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: OIF-Foundations-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify release archives
+        shell: bash
+        run: |
+          test "$(find release-assets -maxdepth 1 -name '*.zip' | wc -l)" -eq 3
+          cd release-assets
+          sha256sum --check ./*.sha256
+          sha256sum ./*.zip > SHA256SUMS.txt
+      - name: Choose release tag
+        id: tag
+        shell: bash
+        run: |
+          version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create tag for successful build
+        if: github.ref_type != 'tag'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if existing_sha="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha' 2>/dev/null)"; then
+            test "$existing_sha" = "$GITHUB_SHA"
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" \
+              -f sha="$GITHUB_SHA" >/dev/null
+          fi
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+              latest_option="--latest=false"
+            else
+              latest_option="--latest"
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --verify-tag \
+              --title "OIF Foundations $RELEASE_TAG" \
+              --generate-notes \
+              "$latest_option"
+          fi

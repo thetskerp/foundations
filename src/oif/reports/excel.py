@@ -368,13 +368,15 @@ def _soils_sheet(book: Workbook, result: dict) -> None:
         row = _section(sheet, row, "Исходные характеристики", 2, 5)
         row = _header(sheet, row, ("Показатель", "Значение", "Единица", "Происхождение"), 2)
         raw = soil.get("raw", {})
+        derived = soil.get("derived", {})
         for index, (key, symbol, unit) in enumerate(RAW_FIELDS):
-            row = _row(sheet, row, (symbol, _number(raw.get(key)), unit,
-                                    f"Таблица грунтов, строка №{soil['number']}"), 2,
+            calculated = key == "c_ii_kpa" and raw.get(key) is None and derived.get(key) is not None
+            value = derived.get(key) if calculated else raw.get(key)
+            origin = derived.get("c_ii_source") if calculated else f"Таблица грунтов, строка №{soil['number']}"
+            row = _row(sheet, row, (symbol, _number(value), unit, origin), 2,
                        fill=PALE if index % 2 else None)
         row = _section(sheet, row, "Расчётные и производные характеристики", 2, 5)
         row = _header(sheet, row, ("Показатель", "Значение", "Единица", "Происхождение"), 2)
-        derived = soil.get("derived", {})
         for index, (key, symbol, unit, origin) in enumerate(DERIVED_FIELDS):
             row = _row(sheet, row, (symbol, _number(derived.get(key)), unit, origin), 2,
                        fill=PALE if index % 2 else None)
@@ -459,7 +461,7 @@ def _settlement_sheet(book: Workbook, result: dict) -> None:
         cell.border = TABLE_BORDER
     summary = (
         ("Hc", _quantity_text(result.get("hc", {}).get("depth") if result.get("hc") else None), "Граница сжимаемой толщи"),
-        ("Критерий Hc", f"σzp ≤ {result.get('hc', {}).get('threshold', '—')}·σzg", result.get("hc", {}).get("mode", "—")),
+        ("Критерий Hc", ("подошва слабого слоя E≤7 МПа" if result.get("hc", {}).get("boundary_rule") == "weak_layer_bottom" else "кровля слоя E>100 МПа" if result.get("hc", {}).get("boundary_rule") == "stiff_layer_top" else f"σzp ≤ {result.get('hc', {}).get('threshold', '—')}·σzg"), result.get("hc", {}).get("mode", "—")),
         ("Осадка s", f"{float(settlement['total']['value']) * 1000:.3f} мм", "Σ Δsi"),
     )
     for index, values in enumerate(summary):

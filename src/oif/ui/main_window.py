@@ -9,16 +9,18 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QFrame, QGridLayout, QGroupBox, QHeaderView, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTextBrowser, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from ..application import open_pilot_catalog, preliminary_for_foundation
+from ..geology_figures import BOREHOLE_DRAFTS
 from ..domain import FoundationInput, FoundationKind, GeologyLayer, Profile, Project, normalize_geology_layers
 from ..project_io import input_fingerprint, load_project, project_workspace_paths, safe_path_component, save_project
 from ..shallow import ShallowFoundationCalculator, ShallowOptions
+from ..piles import calculate_project_pile, PileInputError
 from ..hc import HcSearchMode
 from ..reports.common import SECTION_DEPENDENCIES, SECTION_ORDER
 from ..reports.word import export_word
@@ -77,6 +79,7 @@ QTreeWidget#Navigation { background: #14243A; color: #DCE7F5; border: 0; padding
 QTreeWidget#Navigation::item { min-height: 34px; border-radius: 7px; padding: 3px 8px; }
 QTreeWidget#Navigation::item:hover { background: #203A5C; }
 QTreeWidget#Navigation::item:selected { background: #2F6FED; color: white; }
+QTreeWidget#Navigation::branch:!has-children { background: #14243A; border: 0; }
 QWidget#Page { background: white; border: 1px solid #E2E8F0; border-radius: 14px; }
 QLabel#PageTitle { color: #14243A; font-size: 24px; font-weight: 700; }
 QLabel#Hint { color: #607089; background: #F6F9FD; border: 1px solid #DDE7F3; border-radius: 8px; padding: 10px; }
@@ -116,10 +119,17 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.setStyleSheet(APP_STYLE)
         self._load_project_into_forms()
-        self.nav.setCurrentItem(self.nav.topLevelItem(0))
+        self.nav.setCurrentItem(self.nav.topLevelItem(0).child(0))
 
     def _active_catalog(self) -> ProjectCatalog:
         return ProjectCatalog(self.project, self.catalog)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "scheme_content"):
+            direction = (QBoxLayout.Direction.TopToBottom if self.width() < 1150
+                         else QBoxLayout.Direction.LeftToRight)
+            self.scheme_content.setDirection(direction)
 
     def _build_ui(self):
         root = QWidget()
@@ -141,45 +151,64 @@ class MainWindow(QMainWindow):
         right.addWidget(self.breadcrumb)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
-        self._add_page("Проект", self._project_page())
-        inputs = self._tree("Исходные данные")
-        self._tree("Объект и профиль", inputs)
-        self._screens["Объект и профиль"] = self._screens["Проект"]
+        inputs = self._tree("Исходные данные", group=True)
+        self._add_page("Объект и профиль", self._project_page(), inputs)
         self._add_page("Грунты, разрез и УГВ", self._ground_conditions_page(), inputs)
-        self._add_page("Схема и нагрузки", self._scheme_page(), inputs)
-        calc = self._tree("Расчёты")
-        shallow = self._tree("Фундаменты мелкого заложения", calc)
-        self._add_page("Исходные параметры фундаментов", self._foundations_page(), shallow)
+        self._add_page("Схема и нагрузки", self._scheme_page(), inputs, scroll=True)
+        calc = self._tree("Расчёты", group=True)
+        shallow = self._tree("Мелкое заложение", calc, group=True)
+        self._add_page("Исходные параметры", self._foundations_page(), shallow)
         self._add_page("Предварительный подбор", self._preliminary_page(), shallow)
         self._add_page("Расчёт R и осадки", self._calculation_page(), shallow)
-        self._add_page("Свайные фундаменты", self._pending_page("Отдельный модуль следующих этапов."), calc)
+        self._add_page("Свайные фундаменты", self._pile_page(), calc)
         self._add_page("Сводные результаты", self._summary_page())
-        self._add_page("Отчёты", self._reports_page())
-        refs = self._tree("Справочники")
+        self._add_page("Отчёты", self._reports_page(), scroll=True)
+        refs = self._tree("Справочники", group=True)
         self._add_page("Грунты", self._catalog_soils_page(), refs)
         self._add_page("Схемы и нагрузки", self._catalog_schemes_page(), refs)
-        self._add_page("Таблицы R₀", self._r0_reference_page(), refs)
+        self._add_page("Таблицы R₀", self._r0_reference_page(), refs, scroll=True)
         self._add_page("Нормативные коэффициенты", self._coefficients_page(), refs)
         self._add_page("Экспорт справочника", self._catalog_export_page(), refs)
-        self._add_page("Настройки", self._settings_page())
+        self._add_page("Настройки", self._settings_page(), scroll=True)
         self.nav.expandAll()
         self.nav.currentItemChanged.connect(self._navigate)
 
-    def _tree(self, text: str, parent: QTreeWidgetItem | None = None) -> QTreeWidgetItem:
+    def _tree(self, text: str, parent: QTreeWidgetItem | None = None, *, group: bool = False) -> QTreeWidgetItem:
         item = QTreeWidgetItem([text])
+        if group:
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            font = item.font(0)
+            font.setBold(True)
+            item.setFont(0, font)
         if parent is None:
             self.nav.addTopLevelItem(item)
         else:
             parent.addChild(item)
         return item
 
-    def _add_page(self, name: str, widget: QWidget, parent: QTreeWidgetItem | None = None):
+    def _add_page(self, name: str, widget: QWidget, parent: QTreeWidgetItem | None = None,
+                  *, scroll: bool = False):
         item = self._tree(name, parent)
+        if scroll:
+            viewport = QScrollArea()
+            viewport.setObjectName("PageScroll")
+            viewport.setFrameShape(QFrame.Shape.NoFrame)
+            viewport.setWidgetResizable(True)
+            viewport.setWidget(widget)
+            widget = viewport
         self._screens[name] = self.pages.addWidget(widget)
         return item
 
     def _navigate(self, item, _previous):
         if item is None:
+            return
+        if item.text(0) not in self._screens:
+            if _previous is not None and _previous.text(0) in self._screens:
+                was_blocked = self.nav.blockSignals(True)
+                try:
+                    self.nav.setCurrentItem(_previous)
+                finally:
+                    self.nav.blockSignals(was_blocked)
             return
         labels = []
         current = item
@@ -227,7 +256,7 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
 
     def _project_page(self) -> QWidget:
-        page, layout = self._page("Проект")
+        page, layout = self._page("Объект и профиль")
         form = QFormLayout()
         layout.addLayout(form)
         self.name_edit = QLineEdit()
@@ -239,8 +268,7 @@ class MainWindow(QMainWindow):
         self.project_profile_edit.textChanged.connect(self._update_project_path_preview)
         _form_row(form, "Название профиля проекта", self.project_profile_edit, "Например, номер варианта или фамилия исполнителя.")
         self.profile_combo = QComboBox()
-        self.profile_combo.addItem("Учебный: Hc по 0,2·σzg", Profile.LECTURE_HC_02)
-        self.profile_combo.addItem("Критерий СП: Hc по 0,5·σzg; осадка по лекции", Profile.SP_HC_05_LECTURE_SETTLEMENT)
+        self.profile_combo.addItem("СП: Hc по 0,5·σzg; при E≤7 МПа — особое правило", Profile.SP_HC_05_LECTURE_SETTLEMENT)
         _form_row(form, "Метод определения границы сжимаемой толщи (Hc)", self.profile_combo, LECTURE_SETTLEMENT_HELP)
         path_widget = QWidget()
         path_row = QHBoxLayout(path_widget)
@@ -298,7 +326,7 @@ class MainWindow(QMainWindow):
         self.soils_edit.setPlaceholderText("Например: 29, 40, 81")
         _form_row(soils_form, "Номера грунтов (№ грунта)", self.soils_edit, "Номера строк таблицы 1 из задания на курсовую работу.")
         soils_layout.addLayout(soils_form)
-        soils_note = QLabel("Номера должны соответствовать грунтам, использованным ниже в геологическом разрезе.")
+        soils_note = QLabel("Номера должны соответствовать грунтам разреза. Для техногенного слоя используйте № −1; замещающий грунт выбирается в настройках проекта.")
         soils_note.setObjectName("Hint")
         soils_note.setWordWrap(True)
         soils_layout.addWidget(soils_note)
@@ -311,6 +339,7 @@ class MainWindow(QMainWindow):
         self.geology_mode_combo.addItem("Глубины от поверхности", "depth")
         self.geology_mode_combo.addItem("Абсолютные отметки", "elevation")
         self.geology_mode_combo.currentIndexChanged.connect(self._update_geology_mode)
+        self.geology_mode_combo.currentIndexChanged.connect(self._invalidate_geology_confirmation)
         _form_row(coordinate_form, "Система координат геологического разреза", self.geology_mode_combo)
         self.surface_elevation_edit = QLineEdit()
         self.surface_elevation_edit.setPlaceholderText("например 130,0; пусто — взять максимальную верхнюю отметку")
@@ -323,6 +352,33 @@ class MainWindow(QMainWindow):
         self.geology_hint.setWordWrap(True)
         self.geology_hint.setObjectName("Hint")
         geology_layout.addWidget(self.geology_hint)
+        figure_form = QFormLayout()
+        self.geology_scheme_spin = QSpinBox()
+        self.geology_scheme_spin.setRange(1, 25)
+        self.geology_scheme_spin.setValue(22)
+        self.geology_scheme_spin.valueChanged.connect(self._show_geology_figure)
+        self.geology_scheme_spin.valueChanged.connect(self._invalidate_geology_confirmation)
+        _form_row(figure_form, "Вариант инженерно-геологического разреза", self.geology_scheme_spin,
+                  "Рисунки 1–25 из задания на курсовую работу.")
+        geology_layout.addLayout(figure_form)
+        figure_scroll = QScrollArea()
+        figure_scroll.setWidgetResizable(True)
+        figure_scroll.setMinimumHeight(320)
+        figure_scroll.setMaximumHeight(560)
+        self.geology_figure = QLabel("Схема разреза")
+        self.geology_figure.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        figure_scroll.setWidget(self.geology_figure)
+        geology_layout.addWidget(figure_scroll)
+        self.geology_import = QPushButton("Заполнить по скважине 2 (проверить отметки)")
+        self.geology_import.clicked.connect(self._import_geology_borehole)
+        geology_layout.addWidget(self.geology_import)
+        self.geology_source_note = QLabel()
+        self.geology_source_note.setObjectName("Hint")
+        self.geology_source_note.setWordWrap(True)
+        geology_layout.addWidget(self.geology_source_note)
+        self.geology_confirmed = QCheckBox("Я проверил отметки импортированного разреза, включая нижнюю границу")
+        self.geology_confirmed.setEnabled(False)
+        geology_layout.addWidget(self.geology_confirmed)
         self.layers_table = QTableWidget(0, 4)
         self.layers_table.setHorizontalHeaderLabels(["Номер грунта", "Глубина кровли слоя, м", "Глубина подошвы слоя, м", ""])
         self.layers_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -332,6 +388,9 @@ class MainWindow(QMainWindow):
         self.layers_table.setColumnWidth(3, 42)
         self.layers_table.verticalHeader().setDefaultSectionSize(38)
         self.layers_table.setMinimumHeight(280)
+        self.layers_table.itemChanged.connect(self._invalidate_geology_confirmation)
+        self.layers_table.model().rowsRemoved.connect(self._invalidate_geology_confirmation)
+        self.surface_elevation_edit.textChanged.connect(self._invalidate_geology_confirmation)
         geology_layout.addWidget(self.layers_table)
         add = QPushButton("Добавить слой")
         add.clicked.connect(lambda: self._add_layer_row("", "", ""))
@@ -341,6 +400,7 @@ class MainWindow(QMainWindow):
         water_box = QGroupBox("Уровень грунтовых вод")
         water_form = QFormLayout(water_box)
         self.water_edit = QLineEdit()
+        self.water_edit.textChanged.connect(self._invalidate_geology_confirmation)
         self.water_edit.setPlaceholderText("Глубина УГВ от поверхности, м; пусто — неизвестно")
         self.water_label = QLabel("Глубина уровня грунтовых вод (УГВ), м")
         water_form.addRow(self.water_label, self.water_edit)
@@ -354,6 +414,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(water_box)
         layout.addStretch()
         self._update_geology_mode()
+        self._show_geology_figure()
         return page
 
     def _scheme_page(self) -> QWidget:
@@ -372,8 +433,9 @@ class MainWindow(QMainWindow):
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        content = QHBoxLayout()
+        content = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         content.setSpacing(16)
+        self.scheme_content = content
         self.scheme_image = QLabel("Чертёж схемы")
         self.scheme_image.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         self.scheme_image.setMinimumWidth(360)
@@ -386,7 +448,7 @@ class MainWindow(QMainWindow):
         foundation_box = QGroupBox("Фундаменты для расчёта")
         foundation_layout = QVBoxLayout(foundation_box)
         self.scheme_foundations_table = QTableWidget(0, 3)
-        self.scheme_foundations_table.setHorizontalHeaderLabels(["Включить в расчёт", "Номер фундамента", "Тип фундамента"])
+        self.scheme_foundations_table.setHorizontalHeaderLabels(["В расчёт", "№", "Тип фундамента"])
         self.scheme_foundations_table.verticalHeader().setVisible(False)
         self.scheme_foundations_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.scheme_foundations_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -396,6 +458,7 @@ class MainWindow(QMainWindow):
         self.scheme_foundations_table.itemChanged.connect(self._scheme_foundations_changed)
         foundation_layout.addWidget(self.scheme_foundations_table)
         common_form = QFormLayout()
+        common_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.common_depth_edit = QLineEdit()
         self.common_depth_edit.setPlaceholderText("одинаковая для всех выбранных фундаментов")
         self.common_depth_edit.editingFinished.connect(self._scheme_foundations_changed)
@@ -473,6 +536,46 @@ class MainWindow(QMainWindow):
                 self.water_label.setText("Глубина уровня грунтовых вод (УГВ), м")
                 self.water_edit.setPlaceholderText("например 1,5; пусто — неизвестно")
 
+    def _show_geology_figure(self, *_):
+        number = self.geology_scheme_spin.value()
+        figure = files("oif").joinpath(f"data/geology/{number}.png")
+        if figure.is_file():
+            pixmap = QPixmap(str(figure))
+            self.geology_figure.setPixmap(pixmap.scaled(
+                820, 490, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+        else:
+            self.geology_figure.setPixmap(QPixmap())
+            self.geology_figure.setText("Для этого варианта нет рисунка")
+        draft = BOREHOLE_DRAFTS.get((number, 2))
+        self.geology_import.setEnabled(draft is not None)
+        self.geology_source_note.setText(
+            f"{draft.source}. {draft.note}" if draft else
+            "Для этого рисунка нет подготовленного черновика; отметки введите вручную.")
+
+    def _import_geology_borehole(self):
+        draft = BOREHOLE_DRAFTS[(self.geology_scheme_spin.value(), 2)]
+        if self.layers_table.rowCount() and QMessageBox.question(
+            self, "Заменить слои?", "Текущие строки разреза будут заменены черновиком по скважине. Продолжить?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.geology_mode_combo.setCurrentIndex(self.geology_mode_combo.findData("elevation"))
+        self.surface_elevation_edit.setText(str(draft.surface))
+        self.layers_table.setRowCount(0)
+        for soil, top, bottom in draft.layers:
+            self._add_layer_row(str(soil), str(top), str(bottom))
+        self.soils_edit.setText(", ".join(str(soil) for soil, _, _ in draft.layers))
+        self.water_edit.setText("" if draft.groundwater is None else str(draft.groundwater))
+        self.calc_water_absent.setChecked(False)
+        self.project.calculation_settings["geology_import_source"] = draft.source
+        self.geology_confirmed.setEnabled(True)
+        self.geology_confirmed.setChecked(False)
+
+    def _invalidate_geology_confirmation(self, *_args) -> None:
+        if (not getattr(self, "_loading_forms", False)
+                and self.project.calculation_settings.get("geology_import_source")):
+            self.geology_confirmed.setChecked(False)
+
     def _water_page(self) -> QWidget:
         page, layout = self._page("Уровень грунтовых вод")
         form = QFormLayout()
@@ -492,9 +595,14 @@ class MainWindow(QMainWindow):
         layout.addWidget(hint)
         self.foundations_table = QTableWidget(0, 6)
         self.foundations_table.setHorizontalHeaderLabels([
-            "Номер", "Тип фундамента", "Глубина заложения (d), м",
-            "Ширина подошвы (b), м", "Длина подошвы (l), м", "",
+            "№", "Тип", "Глубина d, м",
+            "Ширина b, м", "Длина l, м", "",
         ])
+        for column, title in enumerate(("Номер фундамента", "Тип фундамента",
+                                        "Глубина заложения фундамента (d), м",
+                                        "Ширина подошвы фундамента (b), м",
+                                        "Длина подошвы фундамента (l), м")):
+            self.foundations_table.horizontalHeaderItem(column).setToolTip(title)
         self.foundations_table.setAlternatingRowColors(True)
         self.foundations_table.verticalHeader().setDefaultSectionSize(38)
         self.foundations_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -517,28 +625,18 @@ class MainWindow(QMainWindow):
         self.prelim_combination = QComboBox()
         self.prelim_combination.addItem("1-е сочетание", 1)
         self.prelim_combination.addItem("2-е сочетание", 2)
-        self.sand_density = QComboBox()
-        self.sand_density.addItem("Не указана", None)
-        self.sand_density.addItem("Плотный", "dense")
-        self.sand_density.addItem("Средней плотности", "medium")
-        self.sand_moisture = QComboBox()
-        self.sand_moisture.addItem("Не указано", None)
-        self.sand_moisture.addItem("Маловлажный", "low")
-        self.sand_moisture.addItem("Влажный", "wet")
-        self.sand_moisture.addItem("Водонасыщенный", "saturated")
         _form_row(form, "Номер рассчитываемого фундамента", self.prelim_foundation)
         _form_row(form, "Сочетание нагрузок", self.prelim_combination, "Первое или второе сочетание из таблицы 2 задания.")
-        _form_row(form, "Плотность сложения песка", self.sand_density, "Признак для выбора R₀ по таблице Б.2 СП 22.13330.2016.")
-        _form_row(form, "Состояние песка по влажности", self.sand_moisture, "Признак для выбора R₀ по таблице Б.2 СП 22.13330.2016.")
         self.prelim_gamma_f = QLineEdit(); self.prelim_gamma_f.setPlaceholderText("кН/м³; из конструкции фундамента и засыпки")
         _form_row(form, "Средний удельный вес фундамента и засыпки (γf), кН/м³", self.prelim_gamma_f,
                   LECTURE_SIZING_HELP + " Используется при учёте собственного веса фундамента и грунта на уступах.")
         layout.addLayout(form)
         note = QLabel(
             "Как считается R₀: 1) по глубине подошвы программа находит несущий слой; "
-            "2) для песка выбирает значение из таблицы Б.2, для глинистого грунта вычисляет e, Ip, IL и интерполирует таблицу Б.3; "
+            "2) для песка берёт крупность из карточки, вычисляет e и Sr, автоматически определяет плотность сложения и состояние по влажности, затем выбирает таблицу Б.2; "
+            "для глинистого грунта вычисляет e, Ip, IL и интерполирует таблицу Б.3; "
             "3) по нагрузке из выбранного сочетания вычисляет A=N/(R₀−γмd). "
-            "Вводить R₀ вручную не нужно. Плотность сложения и состояние по влажности нужны только для песков."
+            "Вводить R₀ и состояние песка вручную не нужно."
         )
         note.setObjectName("Hint")
         note.setWordWrap(True)
@@ -649,7 +747,22 @@ class MainWindow(QMainWindow):
             shown = f"{Decimal(raw):.{digits}f}".rstrip("0").rstrip(".")
             return f"{shown}{(' ' + unit) if unit else ''}"
 
+        density_labels = {"dense": "Плотный", "medium": "Средней плотности", "loose": "Рыхлый"}
+        sand_density = data.get("sand_density")
+        shown_density = escape(density_labels.get(sand_density, str(sand_density))) if sand_density else "—"
+        sr = Decimal(derived["sr"]) if derived.get("sr") is not None else None
+        if sr is None:
+            moisture_state = "—"
+        elif sr <= Decimal("0.5"):
+            moisture_state = "Малой степени водонасыщения"
+        elif sr <= Decimal("0.8"):
+            moisture_state = "Влажный"
+        else:
+            moisture_state = "Насыщенный водой"
+
         raw_rows = (
+            ("Крупность песка для выбора R₀", value("sand_type")),
+            ("Заданная плотность сложения песка", shown_density),
             ("Расчётная плотность по II группе (ρII)", value("rho_ii_g_cm3", "г/см³")),
             ("Расчётный угол внутреннего трения по II группе (φII)", value("phi_ii_deg", "°")),
             ("Расчётное удельное сцепление по II группе (cII)", value("c_ii_kpa", "кПа")),
@@ -663,11 +776,13 @@ class MainWindow(QMainWindow):
             ("Влажность на границе раскатывания (WP)", value("wp")),
             ("Коэффициент фильтрации (Kф)", value("filtration_m_day", "м/сут")),
             ("Расчётное сопротивление сжатию (Rc)", value("rc_mpa", "МПа")),
+            ("Сопротивление сжатию водонасыщенной породы (Rc,sat)", value("rc_saturated_mpa", "МПа")),
         )
         derived_rows = (
             ("Плотность сухого грунта (ρd)", dvalue("rho_d_g_cm3", "г/см³"), "ρII/(1+W)"),
             ("Коэффициент пористости (e)", dvalue("e"), "(ρs−ρd)/ρd"),
             ("Степень водонасыщения (Sr)", dvalue("sr"), "W·ρs/e"),
+            ("Состояние песка по влажности", moisture_state, "по Sr, ГОСТ 25100-2020"),
             ("Число пластичности (Ip)", dvalue("ip"), "WL−WP"),
             ("Показатель текучести (IL)", dvalue("il"), "(W−WP)/Ip"),
             ("Коэффициент для осадки (β)", dvalue("beta"), "по виду грунта"),
@@ -760,7 +875,9 @@ class MainWindow(QMainWindow):
         _form_row(form, "Толщина слоя грунта над подошвой со стороны подвала (hs), м", self.calc_basement_hs, SP_BASEMENT_HELP)
         _form_row(form, "Толщина конструкции пола подвала (hcf), м", self.calc_basement_hcf, SP_BASEMENT_HELP)
         _form_row(form, "Удельный вес конструкции пола подвала (γcf), кН/м³", self.calc_basement_gamma_cf, SP_BASEMENT_HELP)
-        self.calc_weak = QCheckBox("Применить специальное правило СП")
+        self.calc_weak = QCheckBox("Определяется автоматически по E слоя")
+        self.calc_weak.setChecked(True)
+        self.calc_weak.setEnabled(False)
         _form_row(form, "Учёт слабого слоя (E≤7 МПа)", self.calc_weak,
                   "Включает специальную проверку нижней границы сжимаемой толщи по СП.")
         self.calc_hc_mode = QComboBox()
@@ -846,6 +963,9 @@ class MainWindow(QMainWindow):
         for key, run in sorted(runs.items()):
             data = run["snapshot"]
             stale = data.get("input_hash") != input_fingerprint(self.project, run.get("settings", {}))
+            if run.get("kind") == "pile":
+                lines.append(f"{key}: Fd={data['Fd_kn']} кН; {'требуется пересчёт' if stale else 'актуально'}")
+                continue
             lines.extend((f"{key}: {'требуется пересчёт' if stale else 'актуально'}",
                 f"Расчётное сопротивление (R)={data['R']['value']} кПа; "
                 f"среднее давление под подошвой (p)={data['pressure']['mean']['value']} кПа; "
@@ -863,7 +983,7 @@ class MainWindow(QMainWindow):
     def _refresh_report_runs(self):
         selected = self.report_run_combo.currentData()
         self.report_run_combo.clear()
-        for key in sorted(self.project.calculation_runs):
+        for key in sorted(key for key, run in self.project.calculation_runs.items() if run.get("kind") != "pile"):
             self.report_run_combo.addItem(key, key)
         if not self.project.calculation_runs and self.project.calculation_snapshot:
             self.report_run_combo.addItem(self.project.calculation_snapshot.get("load_key", "последний"), "__last__")
@@ -973,7 +1093,10 @@ class MainWindow(QMainWindow):
         sand_box = QGroupBox("Таблица Б.2 — пески, R₀ в кПа")
         sand_layout = QVBoxLayout(sand_box)
         sand_table = QTableWidget(0, 4)
-        sand_table.setHorizontalHeaderLabels(["Вид песка", "Плотность сложения", "Состояние по влажности", "Условное сопротивление (R₀), кПа"])
+        sand_table.setHorizontalHeaderLabels(["Вид песка", "Плотность", "Влажность", "R₀, кПа"])
+        for column, title in enumerate(("Вид песка", "Плотность сложения",
+                                        "Состояние по влажности", "Условное расчётное сопротивление (R₀), кПа")):
+            sand_table.horizontalHeaderItem(column).setToolTip(title)
         density_names = {"dense": "плотный", "medium": "средней плотности"}
         moisture_names = {"low": "маловлажный", "wet": "влажный", "saturated": "насыщенный водой"}
         for soil_name, densities in SAND_B2.items():
@@ -985,9 +1108,10 @@ class MainWindow(QMainWindow):
                         cell = _item(text); cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         sand_table.setItem(row, column, cell)
         sand_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        sand_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        sand_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        sand_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        sand_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        sand_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        sand_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        sand_table.setColumnWidth(3, 90)
         sand_table.setMinimumHeight(260)
         sand_layout.addWidget(sand_table)
         layout.addWidget(sand_box)
@@ -996,9 +1120,12 @@ class MainWindow(QMainWindow):
         clay_layout = QVBoxLayout(clay_box)
         clay_table = QTableWidget(0, 4)
         clay_table.setHorizontalHeaderLabels([
-            "Вид глинистого грунта", "Коэффициент пористости (e)",
-            "Условное сопротивление (R₀) при IL=0, кПа", "Условное сопротивление (R₀) при IL=1, кПа",
+            "Грунт", "e", "R₀ (IL=0)", "R₀ (IL=1)",
         ])
+        for column, title in enumerate(("Вид глинистого грунта", "Коэффициент пористости (e)",
+                                        "Условное сопротивление (R₀) при IL=0, кПа",
+                                        "Условное сопротивление (R₀) при IL=1, кПа")):
+            clay_table.horizontalHeaderItem(column).setToolTip(title)
         for soil_name, rows in CLAY_B3.items():
             for void_ratio, r0_il0, r0_il1 in rows:
                 row = clay_table.rowCount(); clay_table.insertRow(row)
@@ -1008,13 +1135,62 @@ class MainWindow(QMainWindow):
         clay_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in (1, 2, 3):
             clay_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-        clay_table.setColumnWidth(1, 90)
-        clay_table.setColumnWidth(2, 160)
-        clay_table.setColumnWidth(3, 160)
+        clay_table.setColumnWidth(1, 70)
+        clay_table.setColumnWidth(2, 115)
+        clay_table.setColumnWidth(3, 115)
         clay_table.setMinimumHeight(260)
         clay_layout.addWidget(clay_table)
         layout.addWidget(clay_box)
         return page
+
+    def _pile_page(self) -> QWidget:
+        page, layout = self._page("Несущая способность одиночной забивной сваи")
+        note = QLabel("СП 24.13330.2021, п. 7.2.4, формула (7.9). Первый этап: осевая несущая способность висячей сваи на вдавливание в дисперсном грунте. Сечение, длина и γc задаются в настройках; глубина ростверка берётся из выбранного фундамента мелкого заложения.")
+        note.setObjectName("Hint")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        self.pile_foundation = QSpinBox()
+        self.pile_foundation.setRange(1, 999)
+        _form_row(form, "Номер фундамента для ростверка", self.pile_foundation)
+        layout.addLayout(form)
+        button = QPushButton("Рассчитать одиночную сваю")
+        button.clicked.connect(self._calculate_pile)
+        layout.addWidget(button)
+        self.pile_status = self._inline_status()
+        layout.addWidget(self.pile_status)
+        self.pile_result = QTextBrowser()
+        layout.addWidget(self.pile_result, 1)
+        return page
+
+    def _calculate_pile(self) -> None:
+        try:
+            self._forms_to_project()
+            self._require_geology_confirmation()
+            result = calculate_project_pile(self.project, self._active_catalog(), self.pile_foundation.value())
+            settings = self.project.calculation_settings
+            pile_snapshot = result.as_snapshot()
+            pile_snapshot["foundation_number"] = self.pile_foundation.value()
+            pile_snapshot["input_hash"] = input_fingerprint(self.project)
+            self.project.calculation_runs[f"pile:{self.pile_foundation.value()}"] = {
+                "snapshot": pile_snapshot, "settings": dict(settings), "kind": "pile"}
+            self._capture_catalog_snapshot()
+            rows = "".join(
+                f"<tr><td>№{item['soil_number']} → №{item['effective_soil_number']}</td><td>{item['top_m']}–{item['bottom_m']} м</td><td>{item['fi_kpa']:.2f} кПа</td></tr>"
+                for item in result.segments
+            )
+            self.pile_result.setHtml(
+                f"<h2>F<sub>d</sub> = {result.capacity_kn:.2f} кН</h2>"
+                f"<p>Острие: R={result.tip_resistance_kpa:.2f} кПа, A={result.area_m2} м², вклад {result.tip_component_kn:.2f} кН; боковая поверхность: u={result.perimeter_m} м, вклад {result.shaft_component_kn:.2f} кН; глубина острия: {result.tip_depth_m} м.</p>"
+                f"<p>Свая {settings.get('pile_side_m', '0.3')} × {settings.get('pile_side_m', '0.3')} м, длина {settings.get('pile_length_m', '6')} м. {escape(result.gamma_c_explanation)}</p>"
+                f"<table border='1' cellpadding='5'><tr><th>Грунт</th><th>Участок</th><th>f<sub>i</sub></th></tr>{rows}</table>"
+                f"<p>{escape(pile_snapshot['formula'])}. Источник: {escape(result.source)}. Для глинистых грунтов IL вычислен по текущей W; подтвердите его соответствие прогнозируемому состоянию при эксплуатации.</p>"
+                "<p>Расчёт прочности конструкции сваи, ростверка и осадки свайного фундамента в этот этап не входит.</p>"
+            )
+            self._set_inline_status(self.pile_status, "Расчёт одиночной сваи выполнен", "success")
+        except (ValueError, PileInputError) as exc:
+            self.pile_result.clear()
+            self._set_inline_status(self.pile_status, str(exc), "error")
 
     def _settings_page(self) -> QWidget:
         page, layout = self._page("Настройки")
@@ -1043,6 +1219,24 @@ class MainWindow(QMainWindow):
         unit_note.setWordWrap(True)
         units_form.addRow(unit_note)
         layout.addWidget(units_box)
+        geology_box = QGroupBox("Исходный грунт для замены техногенного слоя")
+        geology_form = QFormLayout(geology_box)
+        self.technogenic_replacement_soil = QSpinBox()
+        self.technogenic_replacement_soil.setRange(0, 999)
+        self.technogenic_replacement_soil.setValue(0)
+        _form_row(geology_form, "Номер замещающего грунта", self.technogenic_replacement_soil,
+                  "По умолчанию грунт №0 — мелкий песок. Техногенный слой обозначается в разрезе номером −1.")
+        layout.addWidget(geology_box)
+        pile_box = QGroupBox("Параметры свайного расчёта")
+        pile_form = QFormLayout(pile_box)
+        self.pile_side_m = QLineEdit("0.3")
+        self.pile_length_m = QLineEdit("6")
+        _form_row(pile_form, "Сторона квадратной сваи, м", self.pile_side_m, "По умолчанию 300 × 300 мм.")
+        _form_row(pile_form, "Длина сваи, м", self.pile_length_m, "По указанию преподавателя не менее 6 м.")
+        self.pile_gamma_c = QLineEdit("1.2")
+        _form_row(pile_form, "Коэффициент условий работы сваи (γc)", self.pile_gamma_c,
+                  "1,2 — учебное указание преподавателя; в СП 24 для обычного сооружения приведено 1,0. Не влияет на расчёт мелкого заложения.")
+        layout.addWidget(pile_box)
         layout.addStretch()
         return page
 
@@ -1078,7 +1272,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(row)
         self.report_status = self._inline_status()
         layout.addWidget(self.report_status)
-        layout.addWidget(QLabel("Экспорт доступен после расчёта. При изменении исходных данных программа потребует повторный расчёт."))
+        export_note = QLabel("Экспорт доступен после расчёта. При изменении исходных данных программа потребует повторный расчёт.")
+        export_note.setWordWrap(True)
+        layout.addWidget(export_note)
         layout.addStretch()
         return page
 
@@ -1170,6 +1366,7 @@ class MainWindow(QMainWindow):
         row = self.layers_table.indexAt(button.pos()).row()
         if row >= 0:
             self.layers_table.removeRow(row)
+            self._invalidate_geology_confirmation()
 
     def _remove_foundation_row(self, button: QPushButton):
         row = self.foundations_table.indexAt(button.pos()).row()
@@ -1380,6 +1577,13 @@ class MainWindow(QMainWindow):
             raise ValueError(f"Проверьте исходные данные: {exc}") from exc
 
     def _read_calculation_settings(self) -> dict:
+        pile_gamma_c = Decimal(self.pile_gamma_c.text().strip().replace(",", "."))
+        pile_side_m = Decimal(self.pile_side_m.text().strip().replace(",", "."))
+        pile_length_m = Decimal(self.pile_length_m.text().strip().replace(",", "."))
+        if pile_gamma_c <= 0:
+            raise ValueError("Коэффициент условий работы сваи (γc) должен быть положительным")
+        if pile_side_m <= 0 or pile_length_m < 6:
+            raise ValueError("Сторона сваи должна быть положительной, длина — не менее 6 м")
         return {
             "foundation": self.calc_foundation.value(), "combination": self.calc_combination.currentData(),
             "rigid": self.calc_rigid.currentData(), "ratio": self.calc_ratio.text().strip(),
@@ -1395,8 +1599,37 @@ class MainWindow(QMainWindow):
             "weak": self.calc_weak.isChecked(), "hc_mode": self.calc_hc_mode.currentData(),
             "step": self.calc_step.text().strip(),
             "prelim_gamma_f": self.prelim_gamma_f.text().strip(),
-            "sand_density": self.sand_density.currentData(),
-            "prelim_sand_moisture": self.sand_moisture.currentData(),
+            "technogenic_replacement_soil_number": self.technogenic_replacement_soil.value(),
+            "pile_gamma_c": str(pile_gamma_c),
+            "pile_side_m": str(pile_side_m),
+            "pile_length_m": str(pile_length_m),
+            "geology_import_source": self.project.calculation_settings.get("geology_import_source", ""),
+            "geology_import_confirmed": self.geology_confirmed.isChecked(),
+        }
+
+    def _require_geology_confirmation(self) -> None:
+        if self.project.calculation_settings.get("geology_import_source") and not self.geology_confirmed.isChecked():
+            raise ValueError("Проверьте отметки импортированного разреза, особенно нижнюю границу, и подтвердите их на вкладке грунтов")
+
+    def _capture_catalog_snapshot(self) -> None:
+        active = self._active_catalog()
+        replacement = int(self.project.calculation_settings.get("technogenic_replacement_soil_number", 0))
+        requested = set(self.project.selected_soils) | {layer.soil_number for layer in self.project.layers}
+        effective = {replacement if number == -1 else number for number in requested}
+        soils = {str(number): active.get("soil", str(number)) for number in effective}
+        missing = [number for number, record in soils.items() if record is None]
+        if missing:
+            raise ValueError(f"В справочнике нет грунтов №{', '.join(missing)}; проект нельзя сохранить переносимым")
+        loads = {}
+        for foundation in self.project.foundations:
+            for combination in (1, 2):
+                key = f"{self.project.scheme_number}:{self.project.scheme_variant}:{foundation.number}:{combination}"
+                record = active.get("load", key)
+                if record:
+                    loads[key] = record
+        self.project.catalog_snapshot = {
+            "soils": soils, "loads": loads,
+            "scheme": active.get("scheme", str(self.project.scheme_number)),
         }
 
     def _load_project_into_forms(self):
@@ -1404,7 +1637,7 @@ class MainWindow(QMainWindow):
         p = self.project
         self.name_edit.setText(p.name)
         self.project_profile_edit.setText(p.profile_name)
-        self.profile_combo.setCurrentIndex(self.profile_combo.findData(p.profile))
+        self.profile_combo.setCurrentIndex(0)
         self.scheme_spin.setValue(p.scheme_number or 18)
         self.variant_combo.setCurrentIndex(max(0, self.variant_combo.findData(p.scheme_variant)))
         self.soils_edit.setText(", ".join(map(str, p.selected_soils)))
@@ -1433,6 +1666,13 @@ class MainWindow(QMainWindow):
         self.basement_check.setChecked(p.basement_enabled)
         self.basement_height_edit.setText("" if p.basement_height_m is None else str(p.basement_height_m))
         settings = p.calculation_settings
+        self.technogenic_replacement_soil.setValue(int(settings.get("technogenic_replacement_soil_number", 0)))
+        self.pile_gamma_c.setText(str(settings.get("pile_gamma_c", "1.2")))
+        self.pile_side_m.setText(str(settings.get("pile_side_m", "0.3")))
+        self.pile_length_m.setText(str(settings.get("pile_length_m", "6")))
+        imported = bool(settings.get("geology_import_source"))
+        self.geology_confirmed.setEnabled(imported)
+        self.geology_confirmed.setChecked(imported and bool(settings.get("geology_import_confirmed", False)))
         self.calc_foundation.setValue(settings.get("foundation", 3))
         self.calc_combination.setCurrentIndex(max(0, self.calc_combination.findData(settings.get("combination", 1))))
         self.calc_rigid.setCurrentIndex(max(0, self.calc_rigid.findData(settings.get("rigid"))))
@@ -1443,11 +1683,9 @@ class MainWindow(QMainWindow):
         for name, key in (("calc_moment", "moment"), ("calc_moment_basis", "moment_basis"), ("calc_gamma_f", "gamma_f"), ("calc_gamma_below", "gamma_below"), ("calc_basement_depth", "basement_depth"), ("calc_basement_hs", "basement_hs"), ("calc_basement_hcf", "basement_hcf"), ("calc_basement_gamma_cf", "basement_gamma_cf"), ("calc_submerged", "submerged"), ("calc_step", "step")):
             getattr(self, name).setText(settings.get(key, "0.2" if key == "step" else ""))
         self.calc_water_absent.setChecked(settings.get("water_absent", False))
-        self.calc_weak.setChecked(settings.get("weak", False))
+        self.calc_weak.setChecked(True)
         self.calc_hc_mode.setCurrentIndex(max(0, self.calc_hc_mode.findData(settings.get("hc_mode", HcSearchMode.FIRST_GRID_POINT.value))))
         self.prelim_gamma_f.setText(settings.get("prelim_gamma_f", ""))
-        self.sand_density.setCurrentIndex(max(0, self.sand_density.findData(settings.get("sand_density"))))
-        self.sand_moisture.setCurrentIndex(max(0, self.sand_moisture.findData(settings.get("prelim_sand_moisture"))))
         conversions = p.unit_conversions
         self.unit_tf_to_kn.setText(str(conversions.tf_to_kn))
         self.unit_gravity.setText(str(conversions.gravity_m_s2))
@@ -1462,6 +1700,12 @@ class MainWindow(QMainWindow):
         self._show_loads()
         self._toggle_basement(p.basement_enabled)
         self._refresh_report_runs()
+        pile_runs = [(key, run) for key, run in p.calculation_runs.items() if run.get("kind") == "pile"]
+        if pile_runs:
+            key, run = sorted(pile_runs)[-1]
+            self.pile_result.setPlainText(f"Сохранённый расчёт {key}: Fd = {run['snapshot']['Fd_kn']} кН. Подробности и исходные данные сохранены в проекте.")
+        else:
+            self.pile_result.clear()
         calculation_snapshot = p.calculation_snapshot or {}
         self._show_r_parameters(calculation_snapshot.get("inputs", {}).get("R_parameters", []))
         for name in ("project_status", "preliminary_status", "calculation_status", "report_status"):
@@ -1477,7 +1721,7 @@ class MainWindow(QMainWindow):
         figure = files("oif").joinpath(f"data/schemes/{scheme}.png")
         pixmap = QPixmap()
         if figure.is_file() and pixmap.loadFromData(figure.read_bytes()):
-            self.scheme_image.setPixmap(pixmap.scaled(460, 570, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.scheme_image.setPixmap(pixmap.scaled(400, 570, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         else:
             self.scheme_image.setPixmap(QPixmap())
             self.scheme_image.setText("Для этой схемы нет чертежа")
@@ -1502,8 +1746,15 @@ class MainWindow(QMainWindow):
 
     def _preliminary_calculation(self):
         self._forms_to_project()
+        self._require_geology_confirmation()
         gamma = Quantity.of(Decimal(self.prelim_gamma_f.text().replace(",", ".")), "kN/m3") if self.prelim_gamma_f.text().strip() else None
-        return preliminary_for_foundation(self.project, self._active_catalog(), self.prelim_foundation.value(), self.prelim_combination.currentData(), mean_unit_weight=gamma, sand_density=self.sand_density.currentData(), sand_moisture=self.sand_moisture.currentData())
+        return preliminary_for_foundation(
+            self.project,
+            self._active_catalog(),
+            self.prelim_foundation.value(),
+            self.prelim_combination.currentData(),
+            mean_unit_weight=gamma,
+        )
 
     def _calculate_preliminary(self):
         self._set_inline_status(self.preliminary_status, "Выполняю предварительный расчёт…", "busy")
@@ -1554,6 +1805,7 @@ class MainWindow(QMainWindow):
         self._set_inline_status(self.calculation_status, "Выполняю расчёт…", "busy")
         try:
             self._forms_to_project()
+            self._require_geology_confirmation()
             raw = self.project.calculation_settings
             number = lambda value: Decimal(value.replace(",", "."))
             submerged = {}
@@ -1585,17 +1837,7 @@ class MainWindow(QMainWindow):
             self.project.calculation_snapshot = snapshot
             self.project.calculation_runs[result.load_key] = {"snapshot": snapshot, "settings": dict(raw)}
             self._refresh_report_runs()
-            active = self._active_catalog()
-            used_soils = {str(layer.soil_number): active.get("soil", str(layer.soil_number)) for layer in self.project.layers}
-            scheme = active.get("scheme", str(self.project.scheme_number))
-            loads = {}
-            for foundation in self.project.foundations:
-                for combination in (1, 2):
-                    key = f"{self.project.scheme_number}:{self.project.scheme_variant}:{foundation.number}:{combination}"
-                    record = active.get("load", key)
-                    if record:
-                        loads[key] = record
-            self.project.catalog_snapshot = {"soils": used_soils, "loads": loads, "scheme": scheme}
+            self._capture_catalog_snapshot()
             p = result.pressure
             lines = [f"Фундамент №{result.foundation_number}; сочетание нагрузок {result.combination}",
                      f"Расчётное сопротивление (R) = {result.resistance.value:.3f} кПа; "
@@ -1712,6 +1954,7 @@ class MainWindow(QMainWindow):
             if self.project_path is None:
                 self._set_inline_status(self.report_status, "Сохранение отчёта отменено", "info")
                 return None
+        self._capture_catalog_snapshot()
         save_project(self.project, self.project_path)
         target = self.project_path.parent / f"{filename}.{extension}"
         if target.exists():
@@ -1786,6 +2029,7 @@ class MainWindow(QMainWindow):
         fields = {}
         labels = (("key", "Номер грунта"), ("name", "Наименование грунта"),
                   ("geological_index", "Геологический индекс"),
+                  ("sand_type", "Крупность песка для R₀: крупный / средней крупности / мелкий / пылеватый"),
                   ("rho_ii_g_cm3", "Расчётная плотность по II группе (ρII), г/см³"),
                   ("phi_ii_deg", "Расчётный угол внутреннего трения по II группе (φII), °"),
                   ("c_ii_kpa", "Расчётное удельное сцепление по II группе (cII), кПа"),
@@ -1815,9 +2059,29 @@ class MainWindow(QMainWindow):
             source = raw.pop("source")
             if not source or not raw["name"] or not raw["geological_index"]:
                 raise ValueError("Нужны название, индекс и источник")
+            sand_type = raw.get("sand_type") or None
+            if sand_type:
+                normalized = sand_type.strip().lower()
+                sand_names = {
+                    "крупный": "Песок крупный",
+                    "песок крупный": "Песок крупный",
+                    "средней крупности": "Песок средней крупности",
+                    "песок средней крупности": "Песок средней крупности",
+                    "мелкий": "Песок мелкий",
+                    "песок мелкий": "Песок мелкий",
+                    "пылеватый": "Песок пылеватый",
+                    "песок пылеватый": "Песок пылеватый",
+                }
+                if normalized not in sand_names:
+                    raise ValueError("Неизвестная крупность песка")
+                raw["sand_type"] = sand_names[normalized]
+            else:
+                raw["sand_type"] = None
             for field in ("rho_ii_g_cm3", "phi_ii_deg", "c_ii_kpa", "e_mpa", "rho_i_g_cm3", "phi_i_deg", "c_i_kpa", "rho_s_g_cm3", "w", "wl", "wp", "filtration_m_day"):
                 value = raw[field].replace(",", ".")
                 raw[field] = str(Decimal(value)) if value else None
+            if raw["name"].strip() == "Песок" and raw["sand_type"] is None:
+                raise ValueError("Для грунта с общим названием «Песок» укажите крупность для выбора R₀")
             required = ("rho_ii_g_cm3", "phi_ii_deg", "c_ii_kpa", "e_mpa", "rho_s_g_cm3", "w")
             if any(raw[field] is None for field in required):
                 raise ValueError("Не заполнены обязательные расчётные характеристики")
@@ -1925,6 +2189,7 @@ class MainWindow(QMainWindow):
         self._set_inline_status(self.project_status, "Сохраняю проект…", "busy")
         try:
             self._forms_to_project()
+            self._capture_catalog_snapshot()
             save_project(self.project, self.project_path)
             self.statusBar().showMessage(f"Сохранено: {self.project_path}", 5000)
             self._set_inline_status(
@@ -1941,6 +2206,7 @@ class MainWindow(QMainWindow):
         self._set_inline_status(self.project_status, "Создаю папку и сохраняю проект…", "busy")
         try:
             self._forms_to_project()
+            self._capture_catalog_snapshot()
             parent = self.project_parent_edit.text().strip()
             if not parent:
                 parent = QFileDialog.getExistingDirectory(

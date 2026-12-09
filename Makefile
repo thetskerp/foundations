@@ -8,7 +8,7 @@ help:
 	@echo "make setup   — создать/обновить виртуальное окружение"
 	@echo "make run     — запустить исходники без сборки"
 	@echo "make check   — запустить тесты и быструю проверку интерфейса"
-	@echo "make build   — проверить и собрать macOS .app"
+	@echo "make build   — проверить и собрать macOS .app и ZIP для публикации"
 	@echo "make install — собрать и установить в ~/Applications"
 	@echo "make open    — открыть установленное приложение"
 
@@ -28,8 +28,7 @@ smoke:
 check: test smoke
 
 build: check
-	mkdir -p .pyinstaller-cache
-	env PYINSTALLER_CONFIG_DIR="$(CURDIR)/.pyinstaller-cache" $(PYTHON) -m PyInstaller --noconfirm OIF-Foundations.spec
+	$(PYTHON) scripts/build_release.py
 
 install: build
 	bash scripts/install_macos.sh "$(CURDIR)/$(APP_BUNDLE)"

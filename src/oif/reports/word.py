@@ -49,6 +49,16 @@ def _short(value, places: int = 5) -> str:
     return rendered or "0"
 
 
+def _hc_rule(hc: dict | None) -> str:
+    if not hc:
+        return "—"
+    if hc.get("boundary_rule") == "weak_layer_bottom":
+        return "По подошве слабого слоя E≤7 МПа, п. 5.6.41 СП 22"
+    if hc.get("boundary_rule") == "stiff_layer_top":
+        return "По кровле слоя E>100 МПа, п. 5.6.41 СП 22"
+    return f"σzp ≤ {hc['threshold']}·σzg"
+
+
 SOIL_FORMULAS = {
     "Геологический индекс": "Исходное значение из таблицы грунтов",
     "ρII, г/см³": "Исходное значение из табицы грунтов",
@@ -187,7 +197,8 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
             raw, derived = soil["raw"], soil["derived"]
             soil_rows = [
                 ("Геологический индекс", soil["geological_index"]),
-                ("ρII, г/см³", raw.get("rho_ii_g_cm3")), ("φII, °", raw.get("phi_ii_deg")), ("cII, кПа", raw.get("c_ii_kpa")),
+                ("ρII, г/см³", raw.get("rho_ii_g_cm3")), ("φII, °", raw.get("phi_ii_deg")),
+                ("cII, кПа", raw.get("c_ii_kpa") if raw.get("c_ii_kpa") is not None else derived.get("c_ii_kpa")),
                 ("ρI, г/см³", raw.get("rho_i_g_cm3")), ("φI, °", raw.get("phi_i_deg")), ("cI, кПа", raw.get("c_i_kpa")),
                 ("E, МПа", raw.get("e_mpa")), ("ρs, г/см³", raw.get("rho_s_g_cm3")), ("W", raw.get("w")),
                 ("WL", raw.get("wl")), ("WP", raw.get("wp")), ("Kф, м/сут", raw.get("filtration_m_day")),
@@ -199,7 +210,9 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
                 ("γsb, кН/м³", _short(derived.get("gamma_sb_kn_m3"), 3)), ("Источник", soil.get("source")),
             ]
             _table(document, ("Характеристика", "Значение", "Формула или источник"), [
-                (name, "—" if value is None else value, SOIL_FORMULAS.get(name, "Исходное значение"))
+                (name, "—" if value is None else value,
+                 derived.get("c_ii_source") if name == "cII, кПа" and derived.get("c_ii_source") else
+                 SOIL_FORMULAS.get(name, "Исходное значение"))
                 for name, value in soil_rows
             ])
     if "results" in sections:
@@ -210,7 +223,7 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
             ("Расчётное сопротивление (R)", display_quantity(snapshot["R"]), snapshot.get("formulas", {}).get("R", "—")),
             ("Среднее давление (p)", display_quantity(snapshot["pressure"]["mean"]), snapshot.get("formulas", {}).get("p", "—")),
             ("Условие p ≤ R", "выполнено" if snapshot["mean_pressure_ok"] else "не выполнено", "p ≤ R"),
-            ("Глубина сжимаемой толщи (Hc)", display_quantity(snapshot["hc"]["depth"]) if snapshot.get("hc") else "не определено", f"σzp ≤ {snapshot['hc']['threshold']}·σzg" if snapshot.get("hc") else "—"),
+            ("Глубина сжимаемой толщи (Hc)", display_quantity(snapshot["hc"]["depth"]) if snapshot.get("hc") else "не определено", _hc_rule(snapshot.get("hc"))),
             ("Осадка (s)", display_quantity(snapshot["settlement"]["total"], 4) if snapshot.get("settlement") else "не определена", snapshot.get("formulas", {}).get("s", "—")),
         ])
     if "pressure" in sections:
@@ -229,7 +242,7 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
         section("Послойный расчёт осадки")
         document.add_paragraph(
             f"Hc = {display_quantity(snapshot['hc']['depth'])}; "
-            f"граница по условию σzp ≤ {snapshot['hc']['threshold']}·σzg."
+            f"граница: {_hc_rule(snapshot['hc'])}."
         )
         rows = []
         for index, layer in enumerate(snapshot["settlement"]["layers"], 1):
