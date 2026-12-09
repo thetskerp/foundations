@@ -60,7 +60,7 @@ class SettlementResult:
     source: str = SOURCE
 
 
-def calculate_settlement(*, kind: FoundationKind, width: Quantity, length: Quantity | None, pressure: Quantity, base_depth: Quantity, h_c: Quantity, soils: list[SettlementSoilLayer], groundwater_m: Decimal | None = None, step_fraction: Decimal = Decimal("0.4"), geostatic_stress_at: Callable[[Quantity], Quantity] | None = None) -> SettlementResult:
+def calculate_settlement(*, kind: FoundationKind, width: Quantity, length: Quantity | None, pressure: Quantity, base_depth: Quantity, h_c: Quantity, soils: list[SettlementSoilLayer], groundwater_m: Decimal | None = None, step_fraction: Decimal = Decimal("0.4"), geostatic_stress_at: Callable[[Quantity], Quantity] | None = None, unloading_stress_at: Callable[[Quantity], Quantity] | None = None) -> SettlementResult:
     b = width.to("m").value
     base = base_depth.to("m").value
     hc = h_c.to("m").value
@@ -114,11 +114,17 @@ def calculate_settlement(*, kind: FoundationKind, width: Quantity, length: Quant
         if geostatic_stress_at is not None:
             sigma_zg_top = geostatic_stress_at(Quantity(current, "m")).to("kPa")
             sigma_zg_bottom = geostatic_stress_at(Quantity(next_boundary, "m")).to("kPa")
+        if unloading_stress_at is not None:
+            sigma_zy_top = unloading_stress_at(Quantity(current, "m")).to("kPa")
+            sigma_zy_bottom = unloading_stress_at(Quantity(next_boundary, "m")).to("kPa")
+        elif geostatic_stress_at is not None:
             sigma_zy_top = Quantity(alpha_top * sigma_zg_top.value, "kPa")
             sigma_zy_bottom = Quantity(alpha_bottom * sigma_zg_bottom.value, "kPa")
+        if sigma_zy_top is not None and sigma_zy_bottom is not None:
             sigma_zy_average = Quantity((sigma_zy_top.value + sigma_zy_bottom.value) / 2, "kPa")
             difference = Quantity(sigma - sigma_zy_average.value, "kPa")
-        delta_s = Decimal("0.8") * sigma * (next_boundary - current) / modulus
+        stress_for_settlement = difference.value if unloading_stress_at is not None else sigma
+        delta_s = Decimal("0.8") * stress_for_settlement * (next_boundary - current) / modulus
         generated.append(ElementaryLayer(
             layer.soil_number, current, next_boundary, midpoint, xi, a,
             Quantity(sigma, "kPa"), Quantity(modulus, "kPa"), Quantity(delta_s, "m"),

@@ -14,6 +14,7 @@ from .soil_properties import calculate_soil_properties
 from .units import Quantity
 
 SOURCE = "СП 24.13330.2021, п. 7.2.4, формула (7.9), таблицы 7.2–7.4"
+MAX_PILES_PER_CAP = 6
 
 
 class PileInputError(ValueError):
@@ -162,7 +163,7 @@ def _shaft_resistance(depth: Decimal, soil: dict) -> Decimal:
 class PileSettings:
     side_m: Decimal = Decimal("0.3")
     length_m: Decimal = Decimal("6")
-    gamma_c: Decimal = Decimal("1.2")
+    gamma_c: Decimal = Decimal("1")
     gamma_r_tip: Decimal = Decimal(1)
     gamma_r_shaft: Decimal = Decimal(1)
     installation: str = "забивка сплошной сваи молотом без выемки грунта"
@@ -211,7 +212,7 @@ def pile_settings_from_project(project: Project) -> PileSettings:
         return PileSettings(
             side_m=Decimal(str(data.get("pile_side_m", "0.3")).replace(",", ".")),
             length_m=Decimal(str(data.get("pile_length_m", "6")).replace(",", ".")),
-            gamma_c=Decimal(str(data.get("pile_gamma_c", "1.2")).replace(",", ".")),
+            gamma_c=Decimal(str(data.get("pile_gamma_c", "1")).replace(",", ".")),
         )
     except Exception as exc:
         raise PileInputError("Неверные числовые настройки сваи в проекте") from exc

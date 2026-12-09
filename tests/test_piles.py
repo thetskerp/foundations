@@ -31,7 +31,7 @@ class DrivenPileTests(unittest.TestCase):
         self.assertEqual([x["fi_kpa"] for x in result.segments], [Decimal(35), Decimal(40), Decimal(43)])
         self.assertEqual(result.tip_component_kn, Decimal(222))
         self.assertEqual(result.shaft_component_kn, Decimal("283.2"))
-        self.assertEqual(result.capacity_kn, Decimal("606.24"))
+        self.assertEqual(result.capacity_kn, Decimal("505.20"))
         self.assertIn("учебная настройка", result.gamma_c_explanation)
 
     def test_missing_soil_below_tip_is_not_extrapolated(self):
@@ -50,7 +50,7 @@ class DrivenPileTests(unittest.TestCase):
         result = driven_hanging_pile_capacity(self.project, self.catalog, 3)
         self.assertEqual(result.tip_component_kn, Decimal(408))
         self.assertEqual(result.shaft_component_kn, Decimal("393.6"))
-        self.assertEqual(result.capacity_kn, Decimal("961.92"))
+        self.assertEqual(result.capacity_kn, Decimal("801.60"))
 
     def test_project_gamma_and_technogenic_replacement_are_traceable(self):
         self.project.calculation_settings["pile_gamma_c"] = "1.0"

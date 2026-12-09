@@ -38,7 +38,7 @@ class GeologyFigureTests(unittest.TestCase):
             window._forms_to_project()
             self.assertEqual(str(window.project.layers[0].bottom_m), "4.9")
             self.assertEqual(window.project.calculation_settings["technogenic_replacement_soil_number"], 0)
-            self.assertEqual(window.project.calculation_settings["pile_gamma_c"], "1.2")
+            self.assertEqual(window.project.calculation_settings["pile_gamma_c"], "1")
             self.assertIn("скважина 2", window.project.calculation_settings["geology_import_source"])
             window.geology_confirmed.setChecked(True)
             window.layers_table.removeRow(2)
