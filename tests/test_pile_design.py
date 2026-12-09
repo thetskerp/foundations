@@ -78,9 +78,10 @@ class PileDesignTests(unittest.TestCase):
                          Decimal(1000) + cap + cover + len(result["layout"]) * pile)
 
     def test_limit_is_six_and_no_extrapolation_past_geology(self):
-        with self.assertRaisesRegex(PileInputError, "не более 6 свай"):
+        with self.assertRaisesRegex(PileInputError, "средняя нагрузка на 6 свай") as error:
             design_pile_group(self.project, self.catalog, 3, self.loads(10000),
                               PileGroupSettings(max_length_m=Decimal(12)))
+        self.assertIn("другие типы свай не проверялись", str(error.exception))
 
     def test_first_group_loads_are_required(self):
         with self.assertRaisesRegex(PileInputError, "I группы"):

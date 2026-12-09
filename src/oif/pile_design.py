@@ -245,19 +245,29 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
                     continue
                 chosen = single, points, loads, embedment
                 break
+            mean_six = max((case["N_I_kn"] + cap_weight + cover_weight) / MAX_PILES_PER_CAP
+                           + pile_self_weight for case in cases)
+            if chosen:
+                reason = "Все сочетания проходят по осевому усилию"
+            elif mean_six > allowable:
+                reason = (f"Даже средняя нагрузка на {MAX_PILES_PER_CAP} свай "
+                          f"{mean_six:.2f} кН превышает допускаемую {allowable:.2f} кН")
+            else:
+                reason = "Ни одна схема из не более 6 свай не проходит с учётом момента"
             trace.append({"length_m": pile_length, "tip_depth_m": single.tip_depth_m,
                           "tip_soil_number": single.tip_soil_number,
                           "Fd_kn": single.capacity_kn, "allowable_kn": allowable,
-                          "status": "selected" if chosen else "rejected",
-                          "reason": "Все сочетания проходят по осевому усилию" if chosen else
-                                    "Ни одна схема из не более 6 свай не проходит по осевому усилию"})
+                          "status": "selected" if chosen else "rejected", "reason": reason})
             if chosen:
                 break
         except (PileInputError, StopIteration) as exc:
             trace.append({"length_m": pile_length, "status": "unsupported", "reason": str(exc)})
     if chosen is None:
         reasons = "; ".join(f"{row['length_m']} м: {row['reason']}" for row in trace)
-        raise PileInputError(f"До {settings.max_length_m} м куст из не более 6 свай не подобран. {reasons}")
+        raise PileInputError(
+            f"До {settings.max_length_m} м куст из не более 6 свай не подобран по осевой нагрузке. "
+            "Это предел текущей предварительной модели, а не вывод о невозможности свайного фундамента: "
+            f"длины свыше {settings.max_length_m} м и другие типы свай не проверялись. {reasons}")
     single, points, loads, embedment = chosen
     pile = single.as_snapshot()
     pile.update({"side_m": side, "length_m": single.tip_depth_m - depth,
