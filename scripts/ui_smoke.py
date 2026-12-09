@@ -54,7 +54,7 @@ def main() -> None:
         window._open_screen("Исходные параметры")
         window.resize(1024, 768)
         app.processEvents()
-        assert window.size().width() <= 1024 and window.size().height() <= 768
+        assert window.size().width() <= 1024 and window.size().height() <= 768, (window.size(), window.minimumSizeHint())
         window._open_screen("Схема и нагрузки")
         assert window.scheme_content.direction() == QBoxLayout.Direction.TopToBottom
         window.resize(1220, 780)

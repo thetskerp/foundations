@@ -159,7 +159,7 @@ class MainWindow(QMainWindow):
         shallow = self._tree("Мелкое заложение", calc, group=True)
         self._add_page("Исходные параметры", self._foundations_page(), shallow)
         self._add_page("Предварительный подбор", self._preliminary_page(), shallow)
-        self._add_page("Расчёт R и осадки", self._calculation_page(), shallow)
+        self._add_page("Расчёт R и осадки", self._calculation_page(), shallow, scroll=False)
         self._add_page("Свайные фундаменты", self._pile_page(), calc)
         self._add_page("Сводные результаты", self._summary_page())
         self._add_page("Отчёты", self._reports_page(), scroll=True)
@@ -187,7 +187,7 @@ class MainWindow(QMainWindow):
         return item
 
     def _add_page(self, name: str, widget: QWidget, parent: QTreeWidgetItem | None = None,
-                  *, scroll: bool = False):
+                  *, scroll: bool = True):
         item = self._tree(name, parent)
         if scroll:
             viewport = QScrollArea()
