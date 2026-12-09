@@ -61,7 +61,7 @@ class PileDesignTests(unittest.TestCase):
         result = design_pile_group(self.project, self.catalog, 3, self.loads(1000),
                                    PileGroupSettings(gamma_n=Decimal("1.1")))
         self.assertEqual(Decimal(result["pile"]["allowable_kn"]),
-                         Decimal(result["pile"]["Fd_kn"]) / Decimal("1.4") / Decimal("1.1"))
+                         Decimal(result["pile"]["Fd_kn"]) / (Decimal("1.4") * Decimal("1.1")))
         with self.assertRaisesRegex(PileInputError, "γn"):
             design_pile_group(self.project, self.catalog, 3, self.loads(1000),
                               PileGroupSettings(gamma_n=Decimal("0.9")))

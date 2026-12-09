@@ -2,7 +2,8 @@
 
 Табличные сопротивления применяются только в пределах оцифрованных строк
 таблиц 7.2–7.3. Для обычного сооружения в п. 7.2.4 γc=1; значение 1,2 относится к
-нормальным промежуточным опорам ЛЭП и задаётся только явно.
+нормальным промежуточным опорам ЛЭП. В курсовой по указанию преподавателя
+по умолчанию используется 1,2; поле настройки позволяет изменить его.
 """
 
 from dataclasses import dataclass
@@ -163,7 +164,7 @@ def _shaft_resistance(depth: Decimal, soil: dict) -> Decimal:
 class PileSettings:
     side_m: Decimal = Decimal("0.3")
     length_m: Decimal = Decimal("6")
-    gamma_c: Decimal = Decimal("1")
+    gamma_c: Decimal = Decimal("1.2")
     gamma_r_tip: Decimal = Decimal(1)
     gamma_r_shaft: Decimal = Decimal(1)
     installation: str = "забивка сплошной сваи молотом без выемки грунта"
@@ -186,9 +187,9 @@ class PileCapacityResult:
 
     @property
     def gamma_c_explanation(self) -> str:
-        return ("СП 24, п. 7.2.4: 1,0 для обычного сооружения, "
-                "1,2 для нормальных промежуточных опор ЛЭП; "
-                f"в расчёте принято γc={self.gamma_c}")
+        return ("По заданию преподавателя значение по умолчанию γc=1,2; "
+                "коэффициент можно изменить в настройках проекта. "
+                f"В этом расчёте принято γc={self.gamma_c}")
 
     def as_snapshot(self) -> dict:
         return {
@@ -213,7 +214,7 @@ def pile_settings_from_project(project: Project) -> PileSettings:
         return PileSettings(
             side_m=Decimal(str(data.get("pile_side_m", "0.3")).replace(",", ".")),
             length_m=Decimal(str(data.get("pile_length_m", "6")).replace(",", ".")),
-            gamma_c=Decimal(str(data.get("pile_gamma_c", "1")).replace(",", ".")),
+            gamma_c=Decimal(str(data.get("pile_gamma_c", "1.2")).replace(",", ".")),
         )
     except Exception as exc:
         raise PileInputError("Неверные числовые настройки сваи в проекте") from exc

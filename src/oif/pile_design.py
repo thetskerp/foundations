@@ -182,7 +182,7 @@ def _evaluate_layout(points: list[tuple[Decimal, Decimal]], cases: list[dict],
 
 def design_pile_group(project: Project, catalog: Catalog, foundation_number: int,
                       design_loads: dict[int, dict], settings: PileGroupSettings = PileGroupSettings(),
-                      *, pile_gamma_c: Decimal = Decimal("1")) -> dict:
+                      *, pile_gamma_c: Decimal = Decimal("1.2")) -> dict:
     foundation = next((f for f in project.foundations if f.number == foundation_number), None)
     if foundation is None or any(value is None for value in (foundation.width, foundation.length, foundation.depth)):
         raise PileInputError("Для свайного ростверка нужны ширина, длина и глубина выбранного фундамента")

@@ -194,6 +194,11 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
         )
 
     document.add_heading("2. Несущая способность сваи по грунту", 1)
+    if pile.get("gamma_c") is not None:
+        document.add_paragraph(
+            f"Коэффициент условий работы сваи γc = {_fmt(pile['gamma_c'])} "
+            "(значение из настроек проекта, учтено в Fд)."
+        )
     fd = _decimal(pile.get("Fd_kn"))
     gamma = _decimal(pile.get("gamma_cg"))
     gamma_n = _decimal(pile.get("gamma_n", 1))

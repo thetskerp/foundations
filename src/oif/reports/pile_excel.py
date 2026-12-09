@@ -213,6 +213,7 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
             if pile.get("self_weight_design_kn") is not None else "В старом снимке не сохранён")),
         ("Глубина острия", _number(pile.get("tip_depth_m")), "м", "Значение расчётного ядра"),
         ("Грунт острия", pile.get("tip_soil_number", "—"), "№", "Геологический разрез"),
+        ("Коэффициент условий работы сваи γc", _number(pile.get("gamma_c")), "", "Значение из настроек проекта, учтено в Fд"),
         ("Несущая способность Fд по грунту", _number(fd), "кН", "Результат расчёта отдельной сваи по грунту"),
         ("Сопротивление под остриём", _number(pile.get("tip_component_kn")), "кН", "Результат расчёта отдельной сваи"),
         ("Сопротивление боковой поверхности", _number(pile.get("shaft_component_kn")), "кН", "Результат расчёта отдельной сваи"),

@@ -1293,9 +1293,9 @@ class MainWindow(QMainWindow):
                   "Собственный вес сваи добавляется к усилию на её стволе по примечанию 2 к п. 7.1.11 СП 24.")
         _form_row(pile_form, "Коэффициент надёжности по ответственности (γn)", self.pile_gamma_n,
                   "По умолчанию 1,0; при другом уровне ответственности задайте требуемое значение.")
-        self.pile_gamma_c = QLineEdit("1")
+        self.pile_gamma_c = QLineEdit("1.2")
         _form_row(pile_form, "Коэффициент условий работы сваи (γc)", self.pile_gamma_c,
-                  "По СП 24 для обычного сооружения принят 1,0. Иное значение задавайте по подтверждённым условиям задачи.")
+                  "По заданию преподавателя по умолчанию 1,2. Значение можно изменить; оно сохраняется в проекте и выводится в отчёте.")
         layout.addWidget(pile_box)
         layout.addStretch()
         return page
@@ -1749,7 +1749,7 @@ class MainWindow(QMainWindow):
         self.basement_height_edit.setText("" if p.basement_height_m is None else str(p.basement_height_m))
         settings = p.calculation_settings
         self.technogenic_replacement_soil.setValue(int(settings.get("technogenic_replacement_soil_number", 0)))
-        self.pile_gamma_c.setText(str(settings.get("pile_gamma_c", "1")))
+        self.pile_gamma_c.setText(str(settings.get("pile_gamma_c", "1.2")))
         self.pile_side_m.setText(str(settings.get("pile_side_m", "0.3")))
         self.pile_length_m.setText(str(settings.get("pile_length_m", "6")))
         self.pile_max_length_m.setText(str(settings.get("pile_max_length_m", "12")))

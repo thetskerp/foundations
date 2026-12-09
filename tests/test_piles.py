@@ -31,22 +31,23 @@ class DrivenPileTests(unittest.TestCase):
         self.assertEqual([x["fi_kpa"] for x in result.segments], [Decimal(35), Decimal(40), Decimal(43)])
         self.assertEqual(result.tip_component_kn, Decimal(222))
         self.assertEqual(result.shaft_component_kn, Decimal("283.2"))
-        self.assertEqual(result.capacity_kn, Decimal("505.20"))
-        self.assertIn("γc=1", result.gamma_c_explanation)
+        self.assertEqual(result.capacity_kn, Decimal("606.24"))
+        self.assertIn("γc=1.2", result.gamma_c_explanation)
 
     def test_missing_soil_below_tip_is_not_extrapolated(self):
         self.project.layers = [GeologyLayer("fine", 67, Decimal(0), Decimal(7))]
         with self.assertRaises(PileInputError):
             driven_hanging_pile_capacity(self.project, self.catalog, 3)
 
-    def test_gamma_c_one_is_default_and_old_1_2_result_requires_explicit_setting(self):
-        ordinary = driven_hanging_pile_capacity(self.project, self.catalog, 3)
-        special = driven_hanging_pile_capacity(self.project, self.catalog, 3,
-                                               PileSettings(gamma_c=Decimal("1.2")))
-        self.assertEqual(ordinary.gamma_c, Decimal(1))
-        self.assertEqual(ordinary.capacity_kn, Decimal("505.2"))
-        self.assertEqual(special.capacity_kn, Decimal("606.24"))
-        self.assertEqual(special.capacity_kn, ordinary.capacity_kn * Decimal("1.2"))
+    def test_teacher_default_and_explicit_gamma_c_are_both_applied(self):
+        self.assertEqual(calculate_project_pile(self.project, self.catalog, 3).gamma_c, Decimal("1.2"))
+        teacher_default = driven_hanging_pile_capacity(self.project, self.catalog, 3)
+        user_selected = driven_hanging_pile_capacity(self.project, self.catalog, 3,
+                                                     PileSettings(gamma_c=Decimal("1")))
+        self.assertEqual(teacher_default.gamma_c, Decimal("1.2"))
+        self.assertEqual(teacher_default.capacity_kn, Decimal("606.24"))
+        self.assertEqual(user_selected.capacity_kn, Decimal("505.2"))
+        self.assertEqual(teacher_default.capacity_kn, user_selected.capacity_kn * Decimal("1.2"))
 
     def test_loam_uses_liquidity_index_and_depth_interpolation(self):
         self.project.selected_soils = [29]
@@ -54,7 +55,7 @@ class DrivenPileTests(unittest.TestCase):
         result = driven_hanging_pile_capacity(self.project, self.catalog, 3)
         self.assertEqual(result.tip_component_kn, Decimal(408))
         self.assertEqual(result.shaft_component_kn, Decimal("393.6"))
-        self.assertEqual(result.capacity_kn, Decimal("801.60"))
+        self.assertEqual(result.capacity_kn, Decimal("961.92"))
 
     def test_project_gamma_and_technogenic_replacement_are_traceable(self):
         self.project.calculation_settings["pile_gamma_c"] = "1.0"

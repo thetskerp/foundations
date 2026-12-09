@@ -28,7 +28,7 @@ class PileReportTests(unittest.TestCase):
             "cap": {"width_m": "3.3", "length_m": "3.4", "thickness_m": "0.5",
                     "depth_m": "2", "unit_weight_kn_m3": "25", "weight_factor_i": "1",
                     "weight_kn": "140.25"},
-            "pile": {"side_m": "0.3", "length_m": "6", "tip_depth_m": "8",
+            "pile": {"side_m": "0.3", "length_m": "6", "tip_depth_m": "8", "gamma_c": "1.2",
                      "tip_soil_number": 29, "Fd_kn": "700", "allowable_kn": "500",
                      "gamma_cg": "1.4", "gamma_n": "1", "R_kpa": "7000", "segments": [
                          {"soil_number": 29, "top_m": "2", "bottom_m": "4",
@@ -64,6 +64,7 @@ class PileReportTests(unittest.TestCase):
             text += "\n" + "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
             self.assertIn("A = b·l = 3,3·3,4 = 11,22 м²", text)
             self.assertIn("700/(1,4·1) = 500 кН", text)
+            self.assertIn("γc = 1,2", text)
             self.assertIn("G = V·γ·γᵢ = 5,61·25·1 = 140,25 кН", text)
             self.assertIn("490,25", text)
             self.assertIn("НЕ ПРОВЕРЕНО", text)
@@ -77,6 +78,7 @@ class PileReportTests(unittest.TestCase):
                 values = [summary.cell(row, 2).value for row in range(1, summary.max_row + 1)]
                 self.assertIn(11.22, values)
                 self.assertIn(500, values)
+                self.assertIn(1.2, values)
                 self.assertIn("НЕ ПРОВЕРЕНО", values)
                 self.assertIn("НЕ ТРЕБУЕТСЯ", values)
                 loads = workbook["02 Нагрузки"]
