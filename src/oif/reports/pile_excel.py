@@ -94,28 +94,6 @@ def _validate(project: Project, snapshot: dict) -> None:
         raise ReportError("Исходные данные изменились после свайного расчёта; выполните расчёт повторно")
 
 
-def _settlement_pressure_components(snapshot: dict, result: dict):
-    """Return the four saved load components used by the settlement check."""
-    loads = snapshot["loads"]
-    governing = result.get("governing_combination")
-    load = next((item for item in loads if str(item.get("combination")) == str(governing)), None)
-    if load is None and len(loads) == 1:
-        load = loads[0]
-    cap, pile = snapshot["cap"], snapshot["pile"]
-    if load is None or any(value in (None, "") for value in (
-        load.get("N_II_kn"), cap.get("weight_kn"), cap.get("weight_factor_i"),
-        cap.get("backfill_weight_kn"), cap.get("backfill_weight_factor_i"),
-        pile.get("self_weight_design_kn"), pile.get("self_weight_factor_i"),
-    )):
-        return None
-    n_ii = _decimal(load["N_II_kn"])
-    cap_ii = _decimal(cap["weight_kn"]) / _decimal(cap["weight_factor_i"])
-    cover_ii = _decimal(cap["backfill_weight_kn"]) / _decimal(cap["backfill_weight_factor_i"])
-    pile_ii = _decimal(pile["self_weight_design_kn"]) / _decimal(pile["self_weight_factor_i"])
-    n_piles = len(snapshot["layout"])
-    return n_ii, cap_ii, cover_ii, n_piles, pile_ii
-
-
 def _sheet(book: Workbook, name: str, title: str, columns: tuple[int, ...]):
     sheet = book.create_sheet(name)
     sheet.sheet_view.showGridLines = False
@@ -183,6 +161,7 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
     _row(summary, ("Параметр", "Значение", "Единица", "Подстановка или источник"), header=True)
     for values in (
         ("Объект", project.name, "", "Исходные данные проекта"),
+        ("Слой для острия", snapshot.get("target_tip_soil_number") if snapshot.get("target_tip_soil_number") is not None else "не задан", "№", "Если задан, варианты длины в других слоях отклоняются"),
         ("Ширина ростверка b", _number(width), "м", "Выбранный фундамент мелкого заложения"),
         ("Длина ростверка l", _number(length), "м", "Выбранный фундамент мелкого заложения"),
         ("Толщина ростверка h", _number(thickness), "м", "Принято для курсового расчёта"),
@@ -221,6 +200,7 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
         ("Коэффициент γc,g", _number(gamma), "", "Пункт 7.1.11 СП 24"),
         ("Коэффициент γn", _number(gamma_n), "", "Пункт 7.1.11 СП 24"),
         ("Допускаемая нагрузка Pдоп", _number(allowable), "кН", f"Pдоп = Fд/(γc,g·γn) = {_number(fd)}/({_number(gamma)}×{_number(gamma_n)})"),
+        ("Предварительное число свай n₀", _number(snapshot.get("preliminary_pile_count")), "шт.", "Лекция №8 и чек-лист: нагрузка / Pдоп, округлено вверх"),
         ("Количество свай", len(snapshot["layout"]), "шт.", "Фактическая схема размещения"),
     ):
         _row(summary, values)
@@ -228,25 +208,30 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
         _row(summary, ("Контроль данных", "ТРЕБУЕТСЯ ПЕРЕСЧЁТ", "", "Сохранённое Pдоп не совпадает с Fд/(γc,g·γn)"))
     _section(summary, "Проверки", 4)
     checks = snapshot.get("checks") or {}
-    for label, key in (("Прочность материала сваи", "pile_material"), ("Осадка", "settlement"),
-                       ("Горизонтальная нагрузка", "horizontal"), ("Прочность ростверка", "cap_strength"),
+    for label, key in (("Прочность материала сваи", "pile_material"),
+                       ("Горизонтальная нагрузка", "horizontal"),
+                       ("Прочность ростверка", "cap_strength"),
+                       ("Общая устойчивость основания", "overall_stability"),
                        ("Особые грунты", "special_soils"), ("Соседние сооружения", "neighboring_structures")):
         _row(summary, (label, _check(checks.get(key)), "", "Статус расчётного ядра"))
+    _row(summary, ("Область расчёта", "Только I группа", "", "Расчёт по II группе предельных состояний не выполняется"))
 
     loads = _sheet(book, "02 Нагрузки", "Сочетания и усилия в сваях", (17, 26, 22, 22, 24, 50))
     _row(loads, ("Сочетание", "Показатель", "Значение", "Единица", "Проверка", "Подстановка или пояснение"), header=True)
     n_piles = len(snapshot["layout"])
     sum_x2 = sum((_decimal(item.get("x_m")) ** 2 for item in snapshot["layout"]), Decimal(0))
+    sum_y2 = sum((_decimal(item.get("y_m")) ** 2 for item in snapshot["layout"]), Decimal(0))
     for load in snapshot["loads"]:
         combination = load.get("combination", "—")
         for label, key, unit in (
-            ("Nᵢ", "N_I_kn", "кН"), ("Mᵢ", "M_I_knm", "кН·м"), ("Tᵢ", "T_I_kn", "кН"),
-            ("Nᵢᵢ", "N_II_kn", "кН"), ("Mᵢᵢ", "M_II_knm", "кН·м"), ("Tᵢᵢ", "T_II_kn", "кН"),
+            ("Nᵢ", "N_I_kn", "кН"), ("Mᵧ,I", "M_I_knm", "кН·м"),
+            ("Mₓ,I", "Mx_I_knm", "кН·м"), ("Tᵢ", "T_I_kn", "кН"),
             ("Nпод,I", "N_cap_base_I_kn", "кН"), ("NΣ,I", "N_total_I_kn", "кН"),
-            ("M ростверка", "M_base_I_knm", "кН·м"),
+            ("Mᵧ ростверка", "M_base_I_knm", "кН·м"),
+            ("Mₓ ростверка", "Mx_base_I_knm", "кН·м"),
             ("Nmax", "max_N_kn", "кН"), ("Nmin", "min_N_kn", "кН"),
         ):
-            explanation = "Исходная нагрузка" if key in ("N_I_kn", "M_I_knm", "T_I_kn", "N_II_kn", "M_II_knm", "T_II_kn") else "Результат расчётного ядра"
+            explanation = "Исходная нагрузка" if key in ("N_I_kn", "M_I_knm", "Mx_I_knm", "T_I_kn") else "Результат расчётного ядра"
             if key == "N_cap_base_I_kn":
                 explanation = (f"Nпод = Nᵢ + Gроств + Gгрунта = {_number(load.get('N_I_kn'))} + "
                                f"{_number(cap.get('weight_kn'))} + {_number(cap.get('backfill_weight_kn', 0))} кН")
@@ -263,10 +248,13 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
         for item in load.get("pile_forces") or []:
             position = positions.get(str(item.get("id")), {})
             x = position.get("x_m")
-            moment_term = (f"{_number(load.get('M_base_I_knm'))}×{_number(x)}/{_number(sum_x2)}"
-                           if x is not None and sum_x2 else "0")
-            substitution = (f"Nᵢ = NΣ,I/n + Mxᵢ/Σxⱼ² = "
-                            f"{_number(load.get('N_total_I_kn'))}/{n_piles} + {moment_term} "
+            y = position.get("y_m")
+            moment_y_term = (f"{_number(load.get('M_base_I_knm'))}×{_number(x)}/{_number(sum_x2)}"
+                             if x is not None and sum_x2 else "0")
+            moment_x_term = (f"{_number(load.get('Mx_base_I_knm', 0))}×{_number(y)}/{_number(sum_y2)}"
+                             if y is not None and sum_y2 else "0")
+            substitution = (f"Nᵢ = NΣ,I/n + Mᵧxᵢ/Σxⱼ² + Mₓyᵢ/Σyⱼ² = "
+                            f"{_number(load.get('N_total_I_kn'))}/{n_piles} + {moment_y_term} + {moment_x_term} "
                             f"= {_number(item.get('N_kn'))} кН")
             _row(loads, (str(item.get("id", "—")), _number(position.get("x_m")), _number(position.get("y_m")),
                          _number(item.get("N_kn")), _number(allowable), f"{_check(item.get('ok'))}; {substitution}"))
@@ -289,18 +277,19 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
     _row(notes, ("Источник", str(snapshot.get("source") or "не указан")))
     if cap.get("backfill_assumption"):
         _row(notes, ("Грунт над ростверком", str(cap["backfill_assumption"])))
-    for label, key in (("Прочность материала сваи", "pile_material"), ("Осадка", "settlement"),
+    for label, key in (("Прочность материала сваи", "pile_material"),
                        ("Горизонтальная нагрузка", "horizontal"), ("Прочность ростверка", "cap_strength"),
+                       ("Общая устойчивость основания", "overall_stability"),
                        ("Особые грунты", "special_soils"), ("Соседние сооружения", "neighboring_structures")):
         _row(notes, (label, _check(checks.get(key))))
     for warning in snapshot.get("warnings") or []:
-        _row(notes, ("Предупреждение", str(warning)))
-    _row(notes, ("Область", "Предварительный подбор свайного куста по несущей способности грунта и осевым усилиям."))
+        if "осадк" not in str(warning).casefold():
+            _row(notes, ("Предупреждение", str(warning)))
+    _row(notes, ("Область", "Предварительный подбор свайного куста по несущей способности грунта и осевым усилиям I группы. Расчёт по II группе предельных состояний не выполняется."))
     _row(notes, ("Ограничение", "Чертежи и конструктивное армирование в книгу не включены. Отсутствующие обязательные проверки обозначены как НЕ ПРОВЕРЕНО."))
     _row(notes, ("Ограничение", "Прочность материала сваи в сохранённом расчёте не проверена; Fд определено только по грунту."))
 
-    for key, sheet_name, title in (("settlement", "05 Осадка", "Расчёт осадки свайного куста"),
-                                    ("cap_strength", "06 Ростверк", "Прочность ростверка")):
+    for key, sheet_name, title in (("cap_strength", "05 Ростверк", "Прочность ростверка"),):
         check = checks.get(key) or {}
         if not isinstance(check, dict) or not isinstance(check.get("result"), dict):
             continue
@@ -313,34 +302,6 @@ def export_pile_excel(project: Project, snapshot: dict, path: str | Path) -> Pat
         result = check["result"]
         for name, value in _detail_rows(result):
             _row(detail, ("Результат", name, value))
-        if key == "settlement" and result.get("equivalent_area_m2") is not None:
-            components = _settlement_pressure_components(snapshot, result)
-            external = None
-            if components is not None:
-                n_ii, cap_ii, cover_ii, n_piles, pile_ii = components
-                external = n_ii + cap_ii + cover_ii + n_piles * pile_ii
-                substitution = (f"{_number(n_ii)} + {_number(cap_ii)} + {_number(cover_ii)} + "
-                                f"{n_piles}×{_number(pile_ii)} = {_number(external)} кН")
-            else:
-                cases = result.get("cases") or []
-                governing = result.get("governing_combination")
-                case = next((item for item in cases if str(item.get("combination")) == str(governing)), None)
-                saved = (case or {}).get("external_load_ii_kn")
-                if saved is None:
-                    saved = (check.get("inputs") or {}).get("external_load_ii_kn")
-                if saved is not None:
-                    external = _decimal(saved)
-                    substitution = f"Сохранённая сумма: {_number(external)} кН"
-                else:
-                    substitution = "Состав суммы приведён в результатах расчёта"
-            _row(detail, ("Подстановка", "Nвнеш,II = NII + Gроств,II + Gзас,II + n×Gсв,II", substitution))
-            _row(detail, ("Подстановка", "Aусл, м²", _number(result["equivalent_area_m2"])))
-            if result.get("external_pressure_ii_kpa") is not None:
-                pressure = _number(result["external_pressure_ii_kpa"])
-                if external is not None:
-                    _row(detail, ("Подстановка", "Nвнеш,II/Aусл = pII",
-                                  f"{_number(external)}/{_number(result['equivalent_area_m2'])} = {pressure} кПа"))
-                _row(detail, ("Подстановка", "pII = Nвнеш,II/Aусл, кПа", pressure))
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from itertools import count
 
 from .catalog import Catalog
@@ -20,6 +20,9 @@ from .units import Quantity, unit_weight_from_density
 
 @dataclass(frozen=True)
 class PileGroupSettings:
+    pile_type: str = "driven_hanging"
+    capacity_method: str = "tables"
+    target_tip_soil_number: int | None = None
     initial_length_m: Decimal = Decimal("6")
     max_length_m: Decimal = Decimal("12")
     length_step_m: Decimal = Decimal("1")
@@ -59,6 +62,7 @@ def _load_cases(project: Project, catalog: Catalog, foundation_number: int,
         first = {
             "N_I_kn": _number(given.get("N_I_kn"), f"NI сочетания {combination}"),
             "M_I_knm": _number(given.get("M_I_knm", 0), f"MI сочетания {combination}"),
+            "Mx_I_knm": _number(given.get("Mx_I_knm", 0), f"MxI сочетания {combination}"),
             "T_I_kn": _number(given.get("T_I_kn", 0), f"TI сочетания {combination}"),
         }
         if first["N_I_kn"] <= 0:
@@ -161,18 +165,22 @@ def _evaluate_layout(points: list[tuple[Decimal, Decimal]], cases: list[dict],
                      cap_weight: Decimal, cover_weight: Decimal, pile_self_weight: Decimal,
                      cap_thickness: Decimal,
                      allowable: Decimal) -> list[dict] | None:
-    denominator = sum((x * x for x, _ in points), Decimal(0))
-    if denominator == 0 and any(case["M_I_knm"] + case["T_I_kn"] * cap_thickness != 0 for case in cases):
+    sum_x2 = sum((x * x for x, _ in points), Decimal(0))
+    sum_y2 = sum((y * y for _, y in points), Decimal(0))
+    if (sum_x2 == 0 and any(case["M_I_knm"] + case["T_I_kn"] * cap_thickness != 0 for case in cases)
+            or sum_y2 == 0 and any(case["Mx_I_knm"] != 0 for case in cases)):
         return None
     results = []
     for case in cases:
         cap_base_total = case["N_I_kn"] + cap_weight + cover_weight
         total = cap_base_total + len(points) * pile_self_weight
-        moment = case["M_I_knm"] + case["T_I_kn"] * cap_thickness
-        forces = [total / len(points) + (moment * x / denominator if denominator else Decimal(0))
-                  for x, _ in points]
+        my = case["M_I_knm"] + case["T_I_kn"] * cap_thickness
+        mx = case["Mx_I_knm"]
+        forces = [total / len(points) + (my * x / sum_x2 if sum_x2 else Decimal(0))
+                  + (mx * y / sum_y2 if sum_y2 else Decimal(0)) for x, y in points]
         results.append({**case, "N_cap_base_I_kn": cap_base_total,
-                        "N_total_I_kn": total, "M_base_I_knm": moment,
+                        "N_total_I_kn": total, "M_base_I_knm": my,
+                        "Mx_base_I_knm": mx, "My_base_I_knm": my,
                         "pile_forces": [{"id": i, "N_kn": force, "ok": Decimal(0) <= force <= allowable}
                                         for i, force in enumerate(forces, 1)],
                         "max_N_kn": max(forces), "min_N_kn": min(forces),
@@ -183,6 +191,13 @@ def _evaluate_layout(points: list[tuple[Decimal, Decimal]], cases: list[dict],
 def design_pile_group(project: Project, catalog: Catalog, foundation_number: int,
                       design_loads: dict[int, dict], settings: PileGroupSettings = PileGroupSettings(),
                       *, pile_gamma_c: Decimal = Decimal("1.2")) -> dict:
+    if settings.pile_type != "driven_hanging":
+        raise PileInputError("Для выбранного типа сваи расчёт ещё не реализован; сейчас доступна забивная висячая свая")
+    if settings.capacity_method != "tables":
+        raise PileInputError("Для выбранного метода несущей способности ещё нет исходных данных; сейчас доступны таблицы")
+    if settings.target_tip_soil_number is not None and settings.target_tip_soil_number not in {
+            layer.soil_number for layer in project.layers}:
+        raise PileInputError("Выбранный слой для острия отсутствует в геологическом разрезе")
     foundation = next((f for f in project.foundations if f.number == foundation_number), None)
     if foundation is None or any(value is None for value in (foundation.width, foundation.length, foundation.depth)):
         raise PileInputError("Для свайного ростверка нужны ширина, длина и глубина выбранного фундамента")
@@ -222,6 +237,13 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
             single = driven_hanging_pile_capacity(
                 project, catalog, foundation_number,
                 PileSettings(side_m=side, length_m=pile_length, gamma_c=pile_gamma_c))
+            if (settings.target_tip_soil_number is not None
+                    and single.tip_soil_number != settings.target_tip_soil_number):
+                trace.append({"length_m": pile_length, "tip_depth_m": single.tip_depth_m,
+                              "tip_soil_number": single.tip_soil_number,
+                              "Fd_kn": single.capacity_kn, "status": "rejected",
+                              "reason": f"Острие находится в грунте №{single.tip_soil_number}, выбран грунт №{settings.target_tip_soil_number}"})
+                continue
             layer = next(layer for layer in project.layers
                          if layer.top_m <= single.tip_depth_m < layer.bottom_m)
             soil_number = single.effective_tip_soil_number
@@ -237,6 +259,11 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
                               "status": "rejected", "reason": f"Острие заглублено в слой на {embedment} м; требуется {required} м"})
                 continue
             allowable = single.capacity_kn / (settings.gamma_cg * settings.gamma_n)
+            most_loaded = max(cases, key=lambda case: case["N_I_kn"])
+            eccentric = any(case["Mx_I_knm"] or case["M_I_knm"] or case["T_I_kn"] for case in cases)
+            eta_m = Decimal("1.2") if eccentric else Decimal(1)
+            preliminary_count = int((eta_m * (most_loaded["N_I_kn"] + cap_weight + cover_weight)
+                                     / allowable).to_integral_value(rounding=ROUND_CEILING))
             pile_self_weight = side * side * pile_length * settings.cap_unit_weight_kn_m3 * settings.pile_weight_factor_i
             for points in layouts:
                 loads = _evaluate_layout(points, cases, cap_weight, cover_weight, pile_self_weight,
@@ -257,6 +284,7 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
             trace.append({"length_m": pile_length, "tip_depth_m": single.tip_depth_m,
                           "tip_soil_number": single.tip_soil_number,
                           "Fd_kn": single.capacity_kn, "allowable_kn": allowable,
+                          "preliminary_pile_count": preliminary_count, "eta_m": eta_m,
                           "status": "selected" if chosen else "rejected", "reason": reason})
             if chosen:
                 break
@@ -284,6 +312,9 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
         warnings.append("УГВ глубже нижней границы заданного разреза; в рассмотренных слоях вода не влияет на вес грунта. Проверьте систему отметок УГВ")
     result = {
         "kind": "pile", "foundation_number": foundation_number,
+        "pile_type": settings.pile_type, "capacity_method": settings.capacity_method,
+        "target_tip_soil_number": settings.target_tip_soil_number,
+        "preliminary_pile_count": next(row["preliminary_pile_count"] for row in trace if row["status"] == "selected"),
         "foundation_kind": foundation.kind.value,
         "cap": {"width_m": width, "length_m": length, "thickness_m": settings.cap_thickness_m,
                 "depth_m": depth, "unit_weight_kn_m3": settings.cap_unit_weight_kn_m3,
@@ -295,13 +326,13 @@ def design_pile_group(project: Project, catalog: Catalog, foundation_number: int
         "pile": pile, "Fd_kn": single.capacity_kn,
         "layout": [{"id": i, "x_m": x, "y_m": y} for i, (x, y) in enumerate(points, 1)],
         "loads": loads, "iterations": trace,
-        "checks": {"settlement": {"status": "not_checked"},
-                   "horizontal": {"status": "not_checked" if any(
+        "checks": {"horizontal": {"status": "not_checked" if any(
                        case[field] for case in loads
-                       for field in ("T_I_kn", "T_II_kn", "M_I_knm", "M_II_knm")
+                       for field in ("T_I_kn", "M_I_knm", "Mx_I_knm")
                    ) else "not_required"},
                    "cap_strength": {"status": "not_checked"},
                    "pile_material": {"status": "not_checked", "reason": "Нет класса бетона, армирования и характеристик сваи для проверки по материалу"},
+                   "overall_stability": {"status": "not_checked", "reason": "Применимость проверки общей устойчивости требует условий площадки и нагрузок"},
                    "special_soils": {"status": "not_checked", "reason": "Применимость расчётов для особых грунтов не установлена"},
                    "neighboring_structures": {"status": "not_checked", "reason": "Влияние соседних сооружений не задано"}},
         "warnings": warnings,

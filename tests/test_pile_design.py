@@ -57,6 +57,51 @@ class PileDesignTests(unittest.TestCase):
         self.assertEqual(sum(Decimal(force["N_kn"]) for force in result["loads"][0]["pile_forces"]),
                          Decimal(result["loads"][0]["N_total_I_kn"]))
 
+    def test_preliminary_count_uses_allowable_load(self):
+        result = design_pile_group(self.project, self.catalog, 3, self.loads(1000, 100))
+        self.assertEqual(result["preliminary_pile_count"], 5)
+        self.assertLess(Decimal(result["pile"]["allowable_kn"]), Decimal(result["Fd_kn"]))
+
+    def test_two_axis_moments_are_distributed_by_both_coordinates(self):
+        loads = self.loads(1000, 100)
+        for case in loads.values():
+            case["Mx_I_knm"] = 80
+        result = design_pile_group(self.project, self.catalog, 3, loads)
+        self.assertEqual(result["pile_type"], "driven_hanging")
+        self.assertEqual(result["capacity_method"], "tables")
+        self.assertGreaterEqual(result["preliminary_pile_count"], 1)
+        positions = {item["id"]: item for item in result["layout"]}
+        case = result["loads"][0]
+        sum_x2 = sum(Decimal(item["x_m"]) ** 2 for item in result["layout"])
+        sum_y2 = sum(Decimal(item["y_m"]) ** 2 for item in result["layout"])
+        self.assertGreater(sum_x2, 0)
+        self.assertGreater(sum_y2, 0)
+        for item in case["pile_forces"]:
+            position = positions[item["id"]]
+            expected = (Decimal(case["N_total_I_kn"]) / len(result["layout"])
+                        + Decimal(case["My_base_I_knm"]) * Decimal(position["x_m"]) / sum_x2
+                        + Decimal(case["Mx_base_I_knm"]) * Decimal(position["y_m"]) / sum_y2)
+            self.assertEqual(Decimal(item["N_kn"]), expected)
+
+    def test_unsupported_type_and_method_are_explicit(self):
+        with self.assertRaisesRegex(PileInputError, "выбранного типа"):
+            design_pile_group(self.project, self.catalog, 3, self.loads(1000),
+                              PileGroupSettings(pile_type="bored"))
+        with self.assertRaisesRegex(PileInputError, "выбранного метода"):
+            design_pile_group(self.project, self.catalog, 3, self.loads(1000),
+                              PileGroupSettings(capacity_method="cpt"))
+
+    def test_selected_tip_layer_rejects_other_layers(self):
+        result = design_pile_group(self.project, self.catalog, 3, self.loads(1000),
+                                   PileGroupSettings(target_tip_soil_number=29))
+        self.assertEqual(result["pile"]["tip_soil_number"], 29)
+        self.assertEqual(result["target_tip_soil_number"], 29)
+        self.assertEqual(result["iterations"][0]["status"], "rejected")
+        self.assertIn("выбран грунт №29", result["iterations"][0]["reason"])
+        with self.assertRaisesRegex(PileInputError, "отсутствует"):
+            design_pile_group(self.project, self.catalog, 3, self.loads(1000),
+                              PileGroupSettings(target_tip_soil_number=999))
+
     def test_responsibility_factor_reduces_allowable_load(self):
         result = design_pile_group(self.project, self.catalog, 3, self.loads(1000),
                                    PileGroupSettings(gamma_n=Decimal("1.1")))
@@ -87,14 +132,15 @@ class PileDesignTests(unittest.TestCase):
         with self.assertRaisesRegex(PileInputError, "I группы"):
             design_pile_group(self.project, self.catalog, 3, {})
 
-    def test_horizontal_check_is_pending_if_only_second_group_has_shear(self):
+    def test_second_group_shear_does_not_trigger_first_group_horizontal_check(self):
         for combination in (1, 2):
             self.catalog.put("load", f"99:even:3:{combination}", 2,
                              {"N": Quantity.of(100, "tf").as_dict(),
                               "M": Quantity.of(0, "tf*m").as_dict(),
                               "T": Quantity.of(1, "tf").as_dict()}, "test")
         result = design_pile_group(self.project, self.catalog, 3, self.loads(1000))
-        self.assertEqual(result["checks"]["horizontal"]["status"], "not_checked")
+        self.assertEqual(result["checks"]["horizontal"]["status"], "not_required")
+        self.assertNotIn("settlement", result["checks"])
 
     def test_strip_is_not_treated_as_one_meter_pile_cap(self):
         self.project.foundations = [FoundationInput(3, FoundationKind.STRIP,

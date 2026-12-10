@@ -22,7 +22,6 @@ from ..project_io import input_fingerprint, load_project, project_workspace_path
 from ..shallow import ShallowFoundationCalculator, ShallowOptions
 from ..piles import PileInputError
 from ..pile_design import PileGroupSettings, design_pile_group
-from ..pile_checks import project_pile_settlement
 from ..hc import HcSearchMode
 from ..reports.common import SECTION_DEPENDENCIES, SECTION_ORDER
 from ..reports.word import export_word
@@ -1149,7 +1148,7 @@ class MainWindow(QMainWindow):
 
     def _pile_page(self) -> QWidget:
         page, layout = self._page("Подбор свайного куста под ростверком")
-        note = QLabel("Предварительная модель: забивные висячие сваи сплошного квадратного сечения, погружаемые молотом без выемки грунта. Тип и марка сваи в задании не подтверждены. Ростверк толщиной 0,5 м получает размеры от выбранного столбчатого фундамента. Подбираются не более 6 свай в заданном диапазоне длин; при удлинении грунт под остриём и боковое сопротивление пересчитываются. Для проверки I группы её нагрузки нужно задать отдельно.")
+        note = QLabel("Последовательность по лекции: выбрать тип сваи и способ определения несущей способности, подобрать число и план свай, затем проверить осевые усилия. Пока численно поддержан только табличный расчёт забивной висячей сваи. Ростверк толщиной 0,5 м получает размеры от выбранного столбчатого фундамента; в кусте не более 6 свай. Расчёт по II группе предельных состояний здесь не выполняется.")
         note.setObjectName("Hint")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -1157,9 +1156,25 @@ class MainWindow(QMainWindow):
         self.pile_foundation = QSpinBox()
         self.pile_foundation.setRange(1, 999)
         _form_row(form, "Номер фундамента для ростверка", self.pile_foundation)
+        self.pile_target_soil = QLineEdit()
+        self.pile_target_soil.setPlaceholderText("автоматический подбор, если пусто")
+        _form_row(form, "Грунт для острия, №", self.pile_target_soil,
+                  "По лекции сначала выбирают несущий слой. Если номер задан, принимаются только длины с остриём в этом слое.")
+        self.pile_type = QComboBox()
+        for label, value in (("Забивная висячая (расчёт доступен)", "driven_hanging"),
+                             ("Забивная свая-стойка", "driven_end_bearing"),
+                             ("Буронабивная", "bored"), ("Винтовая", "screw")):
+            self.pile_type.addItem(label, value)
+        _form_row(form, "Тип сваи", self.pile_type)
+        self.pile_capacity_method = QComboBox()
+        for label, value in (("По таблицам (расчёт доступен)", "tables"),
+                             ("По испытаниям", "tests"), ("По статическому зондированию", "cpt")):
+            self.pile_capacity_method.addItem(label, value)
+        _form_row(form, "Метод несущей способности", self.pile_capacity_method)
         self.pile_design_fields = {}
         for combination in (1, 2):
-            for symbol, label, unit in (("N", "N", "тс"), ("M", "M", "тс·м"), ("T", "T", "тс")):
+            for symbol, label, unit in (("N", "N", "тс"), ("M", "Mᵧ", "тс·м"),
+                                        ("Mx", "Mₓ", "тс·м"), ("T", "T", "тс")):
                 field = QLineEdit()
                 field.setPlaceholderText("0" if symbol != "N" else "обязательно")
                 _form_row(form, f"{label} I группы, {combination}-е сочетание, {unit}", field,
@@ -1183,15 +1198,18 @@ class MainWindow(QMainWindow):
             design_loads = {}
             for combination in (1, 2):
                 design_loads[combination] = {}
-                for symbol, field_name, unit in (("N", "N_I_kn", "kN"), ("M", "M_I_knm", "kN*m"), ("T", "T_I_kn", "kN")):
+                for symbol, field_name, unit in (("N", "N_I_kn", "kN"), ("M", "M_I_knm", "kN*m"),
+                                                 ("Mx", "Mx_I_knm", "kN*m"), ("T", "T_I_kn", "kN")):
                     raw = self.pile_design_fields[(combination, symbol)].text().strip()
                     if symbol == "N" and not raw:
                         raise PileInputError(f"Введите NI для сочетания {combination}")
-                    source_unit = "tf*m" if symbol == "M" else "tf"
+                    source_unit = "tf*m" if symbol in ("M", "Mx") else "tf"
                     design_loads[combination][field_name] = Quantity.of(raw.replace(",", ".") if raw else "0", source_unit).to(unit, self.project.unit_conversions).value
             pile_snapshot = design_pile_group(
                 self.project, self._active_catalog(), self.pile_foundation.value(), design_loads,
                 PileGroupSettings(initial_length_m=Decimal(settings["pile_length_m"]),
+                                  pile_type=settings["pile_type"], capacity_method=settings["pile_capacity_method"],
+                                  target_tip_soil_number=settings["pile_target_soil_number"],
                                   max_length_m=Decimal(settings["pile_max_length_m"]),
                                   length_step_m=Decimal(settings["pile_length_step_m"]),
                                   cap_unit_weight_kn_m3=Decimal(settings["pile_cap_unit_weight_kn_m3"]),
@@ -1201,8 +1219,6 @@ class MainWindow(QMainWindow):
                                   gamma_n=Decimal(settings["pile_gamma_n"])),
                 pile_gamma_c=Decimal(settings["pile_gamma_c"]),
             )
-            pile_snapshot["checks"]["settlement"] = project_pile_settlement(
-                self.project, self._active_catalog(), pile_snapshot)
             pile_snapshot["input_hash"] = input_fingerprint(self.project)
             self.project.calculation_runs[f"pile:{self.pile_foundation.value()}"] = {
                 "snapshot": pile_snapshot, "settings": dict(settings), "kind": "pile"}
@@ -1211,21 +1227,14 @@ class MainWindow(QMainWindow):
             pile = pile_snapshot["pile"]
             rows = "".join(f"<tr><td>{row['length_m']}</td><td>{row.get('tip_soil_number', '—')}</td><td>{row.get('Fd_kn', '—')}</td><td>{escape(row['reason'])}</td></tr>" for row in pile_snapshot["iterations"])
             cases = "".join(f"<li>{case['combination']}-е сочетание: Nmax={Decimal(case['max_N_kn']):.2f} кН, Nmin={Decimal(case['min_N_kn']):.2f} кН; {'выполнено' if case['axial_ok'] else 'не выполнено'}</li>" for case in pile_snapshot["loads"])
-            settlement = pile_snapshot["checks"]["settlement"]
-            settlement_text = (
-                f"<p>Расчётная осадка: {Decimal(settlement['result']['settlement_m']) * 1000:.2f} мм "
-                f"(сочетание {settlement['result']['governing_combination']}). "
-                "Проверка предела отложена до подтверждения типа каркаса и допустимой осадки.</p>"
-                if settlement.get("result") else
-                f"<p>Осадка не рассчитана: {escape(settlement.get('reason', 'недостаточно исходных данных'))}.</p>"
-            )
             self.pile_result.setHtml(
                 f"<h2>{len(pile_snapshot['layout'])} сваи длиной {pile['length_m']} м</h2>"
+                f"<p>Предварительное число свай по лекции: {pile_snapshot['preliminary_pile_count']}; "
+                "окончательная схема принята после проверки усилий в каждой свае.</p>"
                 f"<p>F<sub>d</sub>={Decimal(pile['Fd_kn']):.2f} кН; допускаемая нагрузка={Decimal(pile['allowable_kn']):.2f} кН; острие на {pile['tip_depth_m']} м в грунте №{pile['tip_soil_number']}.</p>"
                 f"<p>Ростверк: {pile_snapshot['cap']['width_m']} × {pile_snapshot['cap']['length_m']} × 0,5 м. {cases}</p>"
                 f"<table border='1' cellpadding='5'><tr><th>Длина, м</th><th>Грунт острия</th><th>Fd, кН</th><th>Решение</th></tr>{rows}</table>"
-                + settlement_text +
-                "<p>Распределение осевых усилий предварительное. Статусы осадки, горизонтальной работы и прочности ростверка показаны в отчёте.</p>"
+                "<p>Распределение осевых усилий предварительное. Расчёт по II группе предельных состояний не выполняется. Остальные непроверенные условия указаны в отчёте.</p>"
             )
             self._set_inline_status(self.pile_status, "Предварительный подбор куста выполнен", "success")
         except (ValueError, PileInputError) as exc:
@@ -1637,6 +1646,8 @@ class MainWindow(QMainWindow):
             raise ValueError(f"Проверьте исходные данные: {exc}") from exc
 
     def _read_calculation_settings(self) -> dict:
+        target_soil_text = self.pile_target_soil.text().strip()
+        target_soil = int(target_soil_text) if target_soil_text else None
         pile_gamma_c = Decimal(self.pile_gamma_c.text().strip().replace(",", "."))
         pile_side_m = Decimal(self.pile_side_m.text().strip().replace(",", "."))
         pile_length_m = Decimal(self.pile_length_m.text().strip().replace(",", "."))
@@ -1673,6 +1684,9 @@ class MainWindow(QMainWindow):
             "prelim_gamma_f": self.prelim_gamma_f.text().strip(),
             "technogenic_replacement_soil_number": self.technogenic_replacement_soil.value(),
             "pile_gamma_c": str(pile_gamma_c),
+            "pile_type": self.pile_type.currentData(),
+            "pile_capacity_method": self.pile_capacity_method.currentData(),
+            "pile_target_soil_number": target_soil,
             "pile_side_m": str(pile_side_m),
             "pile_length_m": str(pile_length_m),
             "pile_max_length_m": str(pile_max_length_m),
@@ -1683,7 +1697,7 @@ class MainWindow(QMainWindow):
             "pile_self_weight_factor_i": str(pile_self_weight_factor_i),
             "pile_gamma_n": str(pile_gamma_n),
             "pile_design_loads": {str(combination): {symbol: self.pile_design_fields[(combination, symbol)].text().strip()
-                                                    for symbol in ("N", "M", "T")}
+                                                    for symbol in ("N", "M", "Mx", "T")}
                                   for combination in (1, 2)},
             "geology_import_source": self.project.calculation_settings.get("geology_import_source", ""),
             "geology_import_confirmed": self.geology_confirmed.isChecked(),
@@ -1750,6 +1764,9 @@ class MainWindow(QMainWindow):
         settings = p.calculation_settings
         self.technogenic_replacement_soil.setValue(int(settings.get("technogenic_replacement_soil_number", 0)))
         self.pile_gamma_c.setText(str(settings.get("pile_gamma_c", "1.2")))
+        self.pile_type.setCurrentIndex(max(0, self.pile_type.findData(settings.get("pile_type", "driven_hanging"))))
+        self.pile_capacity_method.setCurrentIndex(max(0, self.pile_capacity_method.findData(settings.get("pile_capacity_method", "tables"))))
+        self.pile_target_soil.setText("" if settings.get("pile_target_soil_number") is None else str(settings["pile_target_soil_number"]))
         self.pile_side_m.setText(str(settings.get("pile_side_m", "0.3")))
         self.pile_length_m.setText(str(settings.get("pile_length_m", "6")))
         self.pile_max_length_m.setText(str(settings.get("pile_max_length_m", "12")))
@@ -1761,7 +1778,7 @@ class MainWindow(QMainWindow):
         self.pile_gamma_n.setText(str(settings.get("pile_gamma_n", "1")))
         for combination in (1, 2):
             values = settings.get("pile_design_loads", {}).get(str(combination), {})
-            for symbol in ("N", "M", "T"):
+            for symbol in ("N", "M", "Mx", "T"):
                 self.pile_design_fields[(combination, symbol)].setText(values.get(symbol, ""))
         imported = bool(settings.get("geology_import_source"))
         self.geology_confirmed.setEnabled(imported)

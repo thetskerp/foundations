@@ -92,28 +92,6 @@ def _validate(project: Project, snapshot: dict) -> None:
         raise ReportError("Исходные данные изменились после свайного расчёта; выполните расчёт повторно")
 
 
-def _settlement_pressure_components(snapshot: dict, result: dict):
-    """Return the four saved load components used by the settlement check."""
-    loads = snapshot["loads"]
-    governing = result.get("governing_combination")
-    load = next((item for item in loads if str(item.get("combination")) == str(governing)), None)
-    if load is None and len(loads) == 1:
-        load = loads[0]
-    cap, pile = snapshot["cap"], snapshot["pile"]
-    if load is None or any(value in (None, "") for value in (
-        load.get("N_II_kn"), cap.get("weight_kn"), cap.get("weight_factor_i"),
-        cap.get("backfill_weight_kn"), cap.get("backfill_weight_factor_i"),
-        pile.get("self_weight_design_kn"), pile.get("self_weight_factor_i"),
-    )):
-        return None
-    n_ii = _decimal(load["N_II_kn"])
-    cap_ii = _decimal(cap["weight_kn"]) / _decimal(cap["weight_factor_i"])
-    cover_ii = _decimal(cap["backfill_weight_kn"]) / _decimal(cap["backfill_weight_factor_i"])
-    pile_ii = _decimal(pile["self_weight_design_kn"]) / _decimal(pile["self_weight_factor_i"])
-    n_piles = len(snapshot["layout"])
-    return n_ii, cap_ii, cover_ii, n_piles, pile_ii
-
-
 def _table(document, headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
     table = document.add_table(rows=1, cols=len(headers))
     table.style = "Table Grid"
@@ -144,7 +122,12 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
     document.add_heading("Предварительный подбор свайного куста", 0)
     document.add_paragraph(project.name)
     document.add_paragraph(f"Фундамент №{snapshot['foundation_number']}. Расчёт приведён для сохранённых сочетаний нагрузок.")
-    document.add_paragraph("Предварительный подбор по несущей способности грунта и осевым усилиям. Обязательные проверки, для которых нет результатов, обозначены как НЕ ПРОВЕРЕНО.")
+    document.add_paragraph("Предварительный подбор по несущей способности грунта и осевым усилиям I группы. Расчёт по II группе предельных состояний не выполняется. Обязательные проверки I группы, для которых нет результатов, обозначены как НЕ ПРОВЕРЕНО.")
+    if snapshot.get("pile_type"):
+        document.add_paragraph("Тип сваи: забивная висячая; метод определения несущей способности: по таблицам.")
+        document.add_paragraph("Заданный слой для острия: " +
+                               (f"грунт №{snapshot['target_tip_soil_number']}" if snapshot.get("target_tip_soil_number") is not None
+                                else "не задан, перебор по доступным слоям"))
 
     document.add_heading("1. Исходные данные", 1)
     _table(document, ("Параметр", "Значение", "Источник"), [
@@ -235,6 +218,13 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
         _table(document, ("Грунт №", "Участок, м", "hᵢ, м", "Середина, м", "fᵢ, кПа", "fᵢhᵢ"), rows)
 
     document.add_heading("3. Размещение свай", 1)
+    if snapshot.get("preliminary_pile_count") is not None:
+        selected = next((row for row in snapshot.get("iterations", []) if row.get("status") == "selected"), {})
+        document.add_paragraph(
+            f"Предварительное число свай по лекции №8 и чек-листу: n₀ = ηₘ·(N₀,I + Gроств + Gгрунта)/Pдоп, "
+            f"ηₘ = {_fmt(selected.get('eta_m', 1))}; после округления вверх n₀ = "
+            f"{snapshot['preliminary_pile_count']}. Окончательная схема определяется проверкой усилия каждой сваи."
+        )
     _table(document, ("Свая", "x, м", "y, м"), [
         (str(item.get("id", "—")), _fmt(item.get("x_m")), _fmt(item.get("y_m")))
         for item in snapshot["layout"]
@@ -245,18 +235,18 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
     n_piles = len(snapshot["layout"])
     positions = {str(item.get("id")): item for item in snapshot["layout"]}
     sum_x2 = sum((_decimal(item.get("x_m")) ** 2 for item in snapshot["layout"]), Decimal(0))
+    sum_y2 = sum((_decimal(item.get("y_m")) ** 2 for item in snapshot["layout"]), Decimal(0))
     for load in snapshot["loads"]:
         document.add_heading(f"Сочетание {load.get('combination', '—')}", 2)
         _table(document, ("Величина", "Значение"), [
             ("Nᵢ, кН", _fmt(load.get("N_I_kn"))),
-            ("Mᵢ, кН·м", _fmt(load.get("M_I_knm"))),
+            ("Mᵧ,I, кН·м", _fmt(load.get("M_I_knm"))),
+            ("Mₓ,I, кН·м", _fmt(load.get("Mx_I_knm", 0))),
             ("Tᵢ, кН", _fmt(load.get("T_I_kn"))),
-            ("Nᵢᵢ, кН", _fmt(load.get("N_II_kn"))),
-            ("Mᵢᵢ, кН·м", _fmt(load.get("M_II_knm"))),
-            ("Tᵢᵢ, кН", _fmt(load.get("T_II_kn"))),
             ("N у подошвы ростверка, кН", _fmt(load.get("N_cap_base_I_kn"))),
             ("NΣ,I, кН", _fmt(load.get("N_total_I_kn"))),
-            ("M на уровне ростверка, кН·м", _fmt(load.get("M_base_I_knm"))),
+            ("Mᵧ на уровне ростверка, кН·м", _fmt(load.get("My_base_I_knm", load.get("M_base_I_knm")))),
+            ("Mₓ на уровне ростверка, кН·м", _fmt(load.get("Mx_base_I_knm", 0))),
         ])
         if load.get("N_total_I_kn") is not None:
             document.add_paragraph(
@@ -268,19 +258,24 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
             )
         if load.get("M_base_I_knm") is not None:
             document.add_paragraph(
-                f"Для распределения по сваям принят момент на уровне ростверка M = {_fmt(load['M_base_I_knm'])} кН·м "
-                f"при исходных Mᵢ = {_fmt(load.get('M_I_knm'))} кН·м и Tᵢ = {_fmt(load.get('T_I_kn'))} кН."
+                f"Для распределения по сваям приняты Mᵧ = {_fmt(load['M_base_I_knm'])} кН·м "
+                f"(исходный Mᵧ,I = {_fmt(load.get('M_I_knm'))} кН·м и Tᵢ = {_fmt(load.get('T_I_kn'))} кН) "
+                f"и Mₓ = {_fmt(load.get('Mx_base_I_knm', 0))} кН·м."
             )
         rows = []
         for item in (load.get("pile_forces") or []):
             x = positions.get(str(item.get("id")), {}).get("x_m")
-            component = (f"{_fmt(load.get('M_base_I_knm'))}·{_fmt(x)}/{_fmt(sum_x2)}"
-                         if x is not None and sum_x2 else "0")
-            substitution = (f"{_fmt(load.get('N_total_I_kn'))}/{n_piles} + {component} "
+            y = positions.get(str(item.get("id")), {}).get("y_m")
+            component_y = (f"{_fmt(load.get('M_base_I_knm'))}·{_fmt(x)}/{_fmt(sum_x2)}"
+                           if x is not None and sum_x2 else "0")
+            component_x = (f"{_fmt(load.get('Mx_base_I_knm', 0))}·{_fmt(y)}/{_fmt(sum_y2)}"
+                           if y is not None and sum_y2 else "0")
+            second_term = (f" + {component_x}" if _decimal(load.get("Mx_base_I_knm", 0)) else "")
+            substitution = (f"{_fmt(load.get('N_total_I_kn'))}/{n_piles} + {component_y}{second_term} "
                             f"= {_fmt(item.get('N_kn'))}")
             rows.append((str(item.get("id", "—")), _fmt(item.get("N_kn")),
                          _fmt(allowable), _check(item.get("ok")), substitution))
-        document.add_paragraph("Проверка каждой сваи: Nᵢ = NΣ,I/n + M·xᵢ/Σxⱼ² ≤ Pдоп. Собственный вес всех свай уже включён в NΣ,I.")
+        document.add_paragraph("Проверка каждой сваи: Nᵢ = NΣ,I/n + Mᵧ·xᵢ/Σxⱼ² + Mₓ·yᵢ/Σyⱼ² ≤ Pдоп. Собственный вес всех свай уже включён в NΣ,I.")
         _table(document, ("Свая", "N, кН", "Pдоп, кН", "Проверка", "Подстановка, кН"), rows)
         document.add_paragraph(
             f"Nmax = {_fmt(load.get('max_N_kn'))} кН; Nmin = {_fmt(load.get('min_N_kn'))} кН; "
@@ -301,61 +296,15 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
     checks = snapshot.get("checks") or {}
     _table(document, ("Проверка", "Статус"), [
         ("Прочность материала сваи", _check(checks.get("pile_material"))),
-        ("Осадка", _check(checks.get("settlement"))),
         ("Горизонтальная нагрузка", _check(checks.get("horizontal"))),
         ("Прочность ростверка", _check(checks.get("cap_strength"))),
+        ("Общая устойчивость основания", _check(checks.get("overall_stability"))),
         ("Особые грунты", _check(checks.get("special_soils"))),
         ("Соседние сооружения", _check(checks.get("neighboring_structures"))),
     ])
-    settlement = checks.get("settlement") or {}
-    if isinstance(settlement, dict) and isinstance(settlement.get("result"), dict):
-        document.add_heading("7. Расчёт осадки свайного куста", 1)
-        document.add_paragraph(f"Статус: {_check(settlement.get('status'))}.")
-        if isinstance(settlement.get("inputs"), dict):
-            document.add_heading("Исходные данные осадки", 2)
-            _table(document, ("Параметр", "Значение"), _detail_rows(settlement["inputs"]))
-        result = settlement["result"]
-        document.add_heading("Результаты осадки", 2)
-        _table(document, ("Параметр", "Значение"), _detail_rows({k: v for k, v in result.items() if k != "elementary_layers"}))
-        if result.get("elementary_layers"):
-            document.add_heading("Послойное суммирование", 2)
-            _table(document, ("Параметр", "Значение"), _detail_rows({"elementary_layers": result["elementary_layers"]}))
-        if result.get("external_pressure_ii_kpa") is not None and result.get("equivalent_area_m2") is not None:
-            components = _settlement_pressure_components(snapshot, result)
-            external = None
-            if components is not None:
-                n_ii, cap_ii, cover_ii, n_piles, pile_ii = components
-                external = n_ii + cap_ii + cover_ii + n_piles * pile_ii
-                document.add_paragraph(
-                    "Состав нагрузки на условную подошву: "
-                    f"Nвнеш,II = NII + Gроств,II + Gзас,II + n·Gсв,II = "
-                    f"{_fmt(n_ii)} + {_fmt(cap_ii)} + {_fmt(cover_ii)} + "
-                    f"{n_piles}·{_fmt(pile_ii)} = {_fmt(external)} кН."
-                )
-            else:
-                cases = result.get("cases") or []
-                governing = result.get("governing_combination")
-                case = next((item for item in cases if str(item.get("combination")) == str(governing)), None)
-                saved = (case or {}).get("external_load_ii_kn")
-                if saved is None:
-                    saved = (settlement.get("inputs") or {}).get("external_load_ii_kn")
-                if saved is not None:
-                    external = _decimal(saved)
-                    document.add_paragraph(
-                        "Состав нагрузки на условную подошву: "
-                        "Nвнеш,II = NII + Gроств,II + Gзас,II + n·Gсв,II; "
-                        f"сохранённая сумма Nвнеш,II = {_fmt(external)} кН."
-                    )
-            document.add_paragraph(
-                f"Давление от внешней нагрузки под условной подошвой: "
-                f"pII = Nвнеш,II/Aусл = "
-                + (f"{_fmt(external)}/{_fmt(result['equivalent_area_m2'])} = " if external is not None else "")
-                + f"{_fmt(result.get('external_pressure_ii_kpa'))} кПа; "
-                f"Aусл = {_fmt(result.get('equivalent_area_m2'))} м²."
-            )
     cap_check = checks.get("cap_strength") or {}
     if isinstance(cap_check, dict) and isinstance(cap_check.get("result"), dict):
-        document.add_heading("8. Прочность ростверка", 1)
+        document.add_heading("7. Прочность ростверка", 1)
         document.add_paragraph(f"Статус: {_check(cap_check.get('status'))}.")
         if isinstance(cap_check.get("inputs"), dict):
             document.add_heading("Исходные данные ростверка", 2)
@@ -365,7 +314,8 @@ def export_pile_word(project: Project, snapshot: dict, path: str | Path) -> Path
         for name, result in (cap_result.get("checks") or {}).items():
             document.add_heading(name, 2)
             _table(document, ("Параметр", "Значение"), _detail_rows(result))
-    warnings = snapshot.get("warnings") or []
+    warnings = [warning for warning in snapshot.get("warnings") or []
+                if "осадк" not in str(warning).casefold()]
     if warnings:
         for warning in warnings:
             document.add_paragraph(str(warning), style="List Bullet")

@@ -70,7 +70,9 @@ class PileReportTests(unittest.TestCase):
             self.assertIn("НЕ ПРОВЕРЕНО", text)
             self.assertIn("НЕ ТРЕБУЕТСЯ", text)
             self.assertIn("ПРИНЯТО", text)
-            self.assertIn("Осадка ещё не рассчитана", text)
+            self.assertIn("Расчёт по II группе предельных состояний не выполняется", text)
+            self.assertNotIn("Осадка ещё не рассчитана", text)
+            self.assertNotIn("Nᵢᵢ, кН", text)
             workbook = load_workbook(excel_path, read_only=True, data_only=True)
             try:
                 self.assertEqual(workbook.sheetnames, ["01 Сводка", "02 Нагрузки", "03 Подбор", "04 Примечания"])
@@ -83,10 +85,11 @@ class PileReportTests(unittest.TestCase):
                 self.assertIn("НЕ ТРЕБУЕТСЯ", values)
                 loads = workbook["02 Нагрузки"]
                 self.assertTrue(any(loads.cell(row, 4).value == 490.25 for row in range(1, loads.max_row + 1)))
+                self.assertFalse(any(loads.cell(row, 2).value == "Nᵢᵢ" for row in range(1, loads.max_row + 1)))
             finally:
                 workbook.close()
 
-    def test_includes_available_settlement_and_cap_results(self):
+    def test_ignores_saved_second_group_results_and_keeps_cap_results(self):
         self.snapshot["checks"]["settlement"] = {
             "status": "pass", "inputs": {"external_load_ii_kn": "660"},
             "result": {"equivalent_area_m2": "12", "external_pressure_ii_kpa": "55",
@@ -107,15 +110,15 @@ class PileReportTests(unittest.TestCase):
             document = Document(word_path)
             text = "\n".join(p.text for p in document.paragraphs)
             text += "\n" + "\n".join(cell.text for table in document.tables for row in table.rows for cell in row.cells)
-            self.assertIn("0,018", text)
+            self.assertNotIn("0,018", text)
+            self.assertNotIn("Расчёт осадки свайного куста", text)
             self.assertIn("capacity_kn_m", text)
             self.assertIn("НЕ ВЫПОЛНЕНО", text)
             workbook = load_workbook(excel_path, read_only=True, data_only=True)
             try:
-                self.assertIn("05 Осадка", workbook.sheetnames)
-                self.assertIn("06 Ростверк", workbook.sheetnames)
-                self.assertTrue(any(workbook["05 Осадка"].cell(row, 3).value == 0.018
-                                    for row in range(1, workbook["05 Осадка"].max_row + 1)))
+                self.assertNotIn("05 Осадка", workbook.sheetnames)
+                self.assertIn("05 Ростверк", workbook.sheetnames)
+                self.assertFalse(any(cell.value == 0.018 for sheet in workbook for row in sheet for cell in row))
             finally:
                 workbook.close()
 
@@ -150,9 +153,8 @@ class PileReportTests(unittest.TestCase):
             self.assertIn("700 + 140,25 + 23 = 863,25 кН", text)
             self.assertIn("863,25 + 2·14,85 = 892,95 кН", text)
             self.assertIn("892,95/2 + 0·-0,6/0,72 = 446,475", text)
-            self.assertIn("600 + 140,25 + 20 + 2·13,5 = 787,25 кН", text)
-            self.assertIn("pII = Nвнеш,II/Aусл", text)
-            self.assertNotIn("pII = NII/Aусл", text)
+            self.assertNotIn("pII = Nвнеш,II/Aусл", text)
+            self.assertNotIn("600 + 140,25 + 20 + 2·13,5 = 787,25 кН", text)
             workbook = load_workbook(excel_path, read_only=True, data_only=True)
             try:
                 summary = workbook["01 Сводка"]
