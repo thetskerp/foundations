@@ -159,6 +159,7 @@ class MainWindow(QMainWindow):
         row.addLayout(right, 1)
         self.breadcrumb = QLabel()
         self.breadcrumb.setObjectName("Breadcrumb")
+        self.breadcrumb.setWordWrap(True)
         header = QHBoxLayout()
         self.navigation_toggle = QPushButton("☰ Скрыть меню")
         self.navigation_toggle.setCheckable(True)
