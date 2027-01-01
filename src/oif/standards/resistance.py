@@ -6,7 +6,8 @@ from decimal import Decimal
 from ..domain import FoundationKind
 from ..units import Quantity
 
-SOURCE_M = "СП 22.13330.2016, табл. 5.5, печ. с. 36–37"
+SOURCE_M = ("СП 22.13330.2016, табл. 5.5, печ. с. 36–37; "
+            "для дробного φII используется линейная интерполяция между узлами")
 SOURCE_R = "СП 22.13330.2016, п. 5.6.7, формула (5.7), печ. с. 34–35"
 SOURCE_PRESSURE = "СП 22.13330.2016, п. 5.6.26–5.6.29, формулы (5.11)–(5.15), печ. с. 40–43"
 
@@ -85,9 +86,14 @@ def basement_reduced_depth(*, base_depth: Quantity, floor_depth: Quantity,
 
 def m_coefficients(phi_ii: Quantity) -> tuple[Decimal, Decimal, Decimal]:
     phi = phi_ii.to("deg").value
-    if phi != phi.to_integral_value() or int(phi) not in M_TABLE:
-        raise ResistanceInputError("φII должен совпадать с узлом таблицы 5.5 (0…45°); интерполяция не утверждена")
-    return M_TABLE[int(phi)]
+    if not min(M_TABLE) <= phi <= max(M_TABLE):
+        raise ResistanceInputError("φII вне таблицы 5.5 (0…45°); экстраполяция запрещена")
+    low = int(phi)
+    if phi == low:
+        return M_TABLE[low]
+    fraction = phi - low
+    return tuple(left + fraction * (right - left)
+                 for left, right in zip(M_TABLE[low], M_TABLE[low + 1]))
 
 
 @dataclass(frozen=True)

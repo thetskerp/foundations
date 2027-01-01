@@ -15,6 +15,7 @@ from .domain import FoundationInput, FoundationKind, GeologyLayer, Profile, Proj
 from .units import Quantity, UnitConversions
 
 SCHEMA_VERSION = 6
+SHALLOW_CALCULATION_METHOD = "shallow-excel-full-layers-v2"
 MAX_MEMBER_BYTES = 25_000_000
 MEMBERS = ("project.json", "catalog_snapshot.json", "calculation_snapshot.json", "report_settings.json")
 
@@ -68,10 +69,13 @@ def _json_bytes(value) -> bytes:
     return json.dumps(_encode(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def input_fingerprint(project: Project, calculation_settings_override: dict | None = None) -> str:
+def input_fingerprint(project: Project, calculation_settings_override: dict | None = None,
+                      *, calculation_method: str | None = SHALLOW_CALCULATION_METHOD) -> str:
     data = {name: getattr(project, name) for name in ("profile", "scheme_number", "scheme_variant", "selected_soils", "foundations", "layers", "geology_coordinate_mode", "surface_elevation_m", "groundwater_m", "basement_enabled", "basement_height_m", "calculation_settings", "unit_conversions")}
     if calculation_settings_override is not None:
         data["calculation_settings"] = calculation_settings_override
+    if calculation_method is not None:
+        data["calculation_method"] = calculation_method
     return hashlib.sha256(_json_bytes(data)).hexdigest()
 
 

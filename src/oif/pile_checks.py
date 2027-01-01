@@ -18,6 +18,8 @@ def project_pile_settlement(project: Project, catalog: Catalog, snapshot: dict) 
     его пятна, поэтому влияние разгрузки не завышается. При невозможности
     доказать применимость метода возвращается явный статус.
     """
+    if str(snapshot.get("calculation_method", "")).startswith("pz-assignment-"):
+        return {"status": "not_calculated", "reason": "Расчёт II группы исключён из принятого алгоритма ПЗ"}
     try:
         if project.groundwater_m is None and not project.calculation_settings.get("water_absent"):
             raise PileSettlementInputError("Укажите УГВ или подтвердите его отсутствие")

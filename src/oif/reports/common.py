@@ -1,5 +1,7 @@
 """Общие данные отчёта; вычислений инженерных величин здесь нет."""
 
+from decimal import Decimal
+
 from ..domain import Project
 from ..project_io import input_fingerprint
 
@@ -51,10 +53,27 @@ def require_snapshot(project: Project) -> dict:
     return snapshot
 
 
-def display_quantity(value: dict | None, places: int = 3) -> str:
+def source_quantity(value: dict | None, places: int = 3, *, trim: bool = True,
+                    decimal_comma: bool = True, russian_units: bool = True) -> str:
+    """Display assignment quantities, retaining an explicit ± sign verbatim."""
     if value is None:
         return "—"
-    return f"{float(value['value']):.{places}f} {value['unit']}"
+    raw = str(value['value']).strip()
+    sign = "±" if raw.startswith("±") else ""
+    raw = raw.removeprefix("±").replace(",", ".")
+    rendered = f"{Decimal(raw):.{places}f}"
+    if trim:
+        rendered = rendered.rstrip("0").rstrip(".") if "." in rendered else rendered
+    if decimal_comma:
+        rendered = rendered.replace(".", ",")
+    units = {"tf": "тс", "tf*m": "тс·м", "kN": "кН", "kN*m": "кН·м",
+             "kPa": "кПа", "MPa": "МПа", "m": "м", "mm": "мм", "m2": "м²", "kN/m3": "кН/м³"}
+    unit = units.get(value['unit'], value['unit']) if russian_units else value['unit']
+    return f"{sign}{rendered or '0'} {unit}"
+
+
+def display_quantity(value: dict | None, places: int = 3) -> str:
+    return source_quantity(value, places, trim=False, decimal_comma=False, russian_units=False)
 
 
 def geology_text(project: Project) -> str:

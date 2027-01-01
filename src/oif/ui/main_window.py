@@ -6,8 +6,9 @@ from html import escape
 from importlib.resources import files
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QPixmap
+from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QFrame, QGridLayout, QGroupBox, QHeaderView, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
@@ -16,18 +17,25 @@ from PySide6.QtWidgets import (
 )
 
 from ..application import open_pilot_catalog, preliminary_for_foundation
+from .. import __version__
 from ..geology_figures import BOREHOLE_DRAFTS
 from ..domain import FoundationInput, FoundationKind, GeologyLayer, Profile, Project, normalize_geology_layers
 from ..project_io import input_fingerprint, load_project, project_workspace_paths, safe_path_component, save_project
 from ..shallow import ShallowFoundationCalculator, ShallowOptions
+from ..settlement_table import SETTLEMENT_TABLE_HEADERS, SettlementTableError, format_settlement_cell, settlement_hc_description, settlement_table_columns, settlement_table_display_rows, settlement_table_headers
+from ..stress_diagram import StressDiagramError, build_stress_diagram, render_stress_svg
+from .stress_diagram import stress_diagram_image
 from ..piles import PileInputError
-from ..pile_design import PileGroupSettings, design_pile_group
+from ..pile_design import PileGroupSettings, assignment_load_cases, design_pile_group
+from ..pile_project import PILE_CALCULATION_METHOD, PILE_INPUT_HASH_KIND, pile_input_fingerprint, pile_snapshot_is_current, pile_run_key
+from ..pz_settlement import MODE_LECTURE, MODE_MASS, STRESS_MODES, STRESS_LABELS, settlement_mode, settlement_method
 from ..hc import HcSearchMode
 from ..reports.common import SECTION_DEPENDENCIES, SECTION_ORDER
 from ..reports.word import export_word
 from ..reports.excel import export_excel
 from ..reports.pile_word import export_pile_word
 from ..reports.pile_excel import export_pile_excel
+from ..reports.pz_word import export_pz_word
 from ..reports.catalog_export import export_catalog_excel, export_catalog_pdf
 from ..sizing import auto_size_area, preliminary_geometry
 from ..catalog_snapshot import ProjectCatalog
@@ -151,7 +159,13 @@ class MainWindow(QMainWindow):
         row.addLayout(right, 1)
         self.breadcrumb = QLabel()
         self.breadcrumb.setObjectName("Breadcrumb")
-        right.addWidget(self.breadcrumb)
+        header = QHBoxLayout()
+        self.navigation_toggle = QPushButton("☰ Скрыть меню")
+        self.navigation_toggle.setCheckable(True)
+        self.navigation_toggle.toggled.connect(self._set_navigation_collapsed)
+        header.addWidget(self.navigation_toggle)
+        header.addWidget(self.breadcrumb, 1)
+        right.addLayout(header)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
         inputs = self._tree("Исходные данные", group=True)
@@ -164,6 +178,7 @@ class MainWindow(QMainWindow):
         self._add_page("Предварительный подбор", self._preliminary_page(), shallow)
         self._add_page("Расчёт R и осадки", self._calculation_page(), shallow)
         self._add_page("Свайные фундаменты", self._pile_page(), calc)
+        self._add_page("Таблицы осадок", self._settlement_page(), calc)
         self._add_page("Сводные результаты", self._summary_page())
         self._add_page("Отчёты", self._reports_page(), scroll=True)
         refs = self._tree("Справочники", group=True)
@@ -175,6 +190,10 @@ class MainWindow(QMainWindow):
         self._add_page("Настройки", self._settings_page(), scroll=True)
         self.nav.expandAll()
         self.nav.currentItemChanged.connect(self._navigate)
+
+    def _set_navigation_collapsed(self, collapsed: bool) -> None:
+        self.nav.setVisible(not collapsed)
+        self.navigation_toggle.setText("☰ Показать меню" if collapsed else "☰ Скрыть меню")
 
     def _tree(self, text: str, parent: QTreeWidgetItem | None = None, *, group: bool = False) -> QTreeWidgetItem:
         item = QTreeWidgetItem([text])
@@ -224,6 +243,12 @@ class MainWindow(QMainWindow):
             self.pages.setCurrentIndex(index)
         if item.text(0) == "Сводные результаты":
             self._refresh_summary()
+        elif item.text(0) == "Свайные фундаменты":
+            try:
+                self._forms_to_project()
+            except ValueError as exc:
+                self._refresh_pile_foundations()
+                self.pile_result.setPlainText(f"Требуется пересчёт. {exc}")
 
     def _open_screen(self, name: str):
         matches = self.nav.findItems(name, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive, 0)
@@ -288,7 +313,7 @@ class MainWindow(QMainWindow):
         self.project_path_preview.setObjectName("Hint")
         self.project_path_preview.setWordWrap(True)
         _form_row(form, "Итоговая папка проекта", self.project_path_preview)
-        note = QLabel("Формула осадки в обоих вариантах — из лекции № 5. Предельная осадка по типу здания не проверяется.")
+        note = QLabel("Для мелкого заложения используется согласованный расчёт по Excel. Для свай доступны вариант по лекции 5, с. 6 и сравнительный вариант с весом массива и вычетом фонового напряжения. Таблицы содержат граничные и средние напряжения. Предельная осадка по типу здания не проверяется.")
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QHBoxLayout()
@@ -879,9 +904,8 @@ class MainWindow(QMainWindow):
                   "Включает специальную проверку нижней границы сжимаемой толщи по СП.")
         self.calc_hc_mode = QComboBox()
         self.calc_hc_mode.addItem("Первая расчётная отметка по сетке", HcSearchMode.FIRST_GRID_POINT.value)
-        self.calc_hc_mode.addItem("Линейное пересечение между отметками", HcSearchMode.LINEAR_CROSSING.value)
         _form_row(form, "Способ определения границы сжимаемой толщи (Hc)", self.calc_hc_mode,
-                  LECTURE_SETTLEMENT_HELP + " Первая отметка следует расчётной сетке; линейное пересечение уточняет положение между узлами.")
+                  "Сначала выделяются элементарные слои. Hc принимается по нижней границе первого слоя, где выполнен критерий; последний слой не обрезается интерполяцией.")
         self.calc_step = QLineEdit("0.2")
         _form_row(form, "Относительная толщина слоя (hi/b≤0,4)", self.calc_step,
                   "Лекция №5: толщина каждого элементарного слоя hi должна удовлетворять hi ≤ 0,4·b.")
@@ -922,7 +946,255 @@ class MainWindow(QMainWindow):
         self.calc_result = QTextBrowser()
         self.calc_result.setMinimumHeight(260)
         layout.addWidget(self.calc_result, 1)
+        settlement_button = QPushButton("Открыть таблицу осадки")
+        settlement_button.clicked.connect(lambda: self._open_settlement_table((self.project.calculation_snapshot or {}).get("load_key")))
+        layout.addWidget(settlement_button)
         return page
+
+    def _settlement_page(self) -> QWidget:
+        page, layout = self._page("Таблицы осадок")
+        settlement_box = QGroupBox("Сохранённая расчётная таблица")
+        settlement_layout = QVBoxLayout(settlement_box)
+        self.settlement_run_combo = QComboBox()
+        self.settlement_run_combo.currentIndexChanged.connect(self._show_settlement_table)
+        settlement_layout.addWidget(self.settlement_run_combo)
+        self.settlement_status = QLabel()
+        self.settlement_status.setWordWrap(True)
+        settlement_layout.addWidget(self.settlement_status)
+        self.settlement_geometry = QLabel()
+        self.settlement_geometry.setWordWrap(True)
+        settlement_layout.addWidget(self.settlement_geometry)
+        self.settlement_table = QTableWidget(0, len(SETTLEMENT_TABLE_HEADERS))
+        self.settlement_table.setHorizontalHeaderLabels(SETTLEMENT_TABLE_HEADERS)
+        self.settlement_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.settlement_table.verticalHeader().setVisible(False)
+        self.settlement_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.settlement_table.horizontalHeader().setMinimumSectionSize(90)
+        self.settlement_table.setMinimumHeight(450)
+        settlement_layout.addWidget(self.settlement_table)
+        self.settlement_total = QLabel()
+        settlement_layout.addWidget(self.settlement_total)
+        layout.addWidget(settlement_box)
+        self.stress_diagram_box = QGroupBox("Схема фундамента и эпюры напряжений")
+        diagram_layout = QVBoxLayout(self.stress_diagram_box)
+        self.stress_diagram_note = QLabel("Выберите сохранённый расчёт фундамента.")
+        self.stress_diagram_note.setWordWrap(True)
+        diagram_layout.addWidget(self.stress_diagram_note)
+        self.stress_diagram_view = QSvgWidget()
+        self.stress_diagram_view.setMinimumHeight(650)
+        self.stress_diagram_view.hide()
+        diagram_layout.addWidget(self.stress_diagram_view)
+        actions = QHBoxLayout()
+        self.stress_svg_button = QPushButton("Сохранить SVG")
+        self.stress_png_button = QPushButton("Сохранить PNG")
+        self.stress_svg_button.clicked.connect(lambda: self._save_stress_diagram("svg"))
+        self.stress_png_button.clicked.connect(lambda: self._save_stress_diagram("png"))
+        for button in (self.stress_svg_button, self.stress_png_button):
+            button.setEnabled(False)
+            actions.addWidget(button)
+        diagram_layout.addLayout(actions)
+        self._stress_diagram_svg = None
+        layout.addWidget(self.stress_diagram_box)
+        return page
+
+    def _clear_stress_diagram(self, message="Выберите сохранённый расчёт фундамента.") -> None:
+        self._stress_diagram_svg = None
+        self.stress_diagram_view.hide()
+        self.stress_diagram_note.setText(message)
+        self.stress_svg_button.setEnabled(False)
+        self.stress_png_button.setEnabled(False)
+
+    def _show_stress_diagram(self, snapshot: dict, settings: dict, *, stale: bool, is_pile: bool) -> None:
+        self.stress_diagram_box.setVisible(True)
+        if stale:
+            self._clear_stress_diagram("Размеры или исходные данные изменились. Для эпюры выполните расчёт повторно.")
+            return
+        try:
+            diagram_project = self._project_for_pile_run({"snapshot": snapshot}) if is_pile else self.project
+            diagram = build_stress_diagram(diagram_project, snapshot, settings)
+            svg = render_stress_svg(diagram)
+            self.stress_diagram_view.load(QByteArray(svg.encode("utf-8")))
+            self.stress_diagram_view.renderer().setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        except (StressDiagramError, ValueError, ArithmeticError) as exc:
+            self._clear_stress_diagram(str(exc))
+            return
+        self._stress_diagram_svg = svg
+        self.stress_diagram_view.show()
+        mass = is_pile and (snapshot.get("settlement_table") or {}).get("stress_mode") == MODE_MASS
+        pile_formula = ("Сравнительный вариант: σzp=α·p; σzy=α·σzg,0; s=0,8·Σ((σzp,ср−σzy,ср)·h/E). "
+                        if mass else "Осадка — по лекции 5, с. 6: s=0,8·Σ(σzp,ср·h/E). ")
+        self.stress_diagram_note.setText(
+            ("Начало координат — центр условной подошвы на уровне острий. "
+             "План показывает все сваи; разрез — проекцию рядов. "
+             + pile_formula if is_pile else
+             "Начало координат — центр подошвы; глубина z положительна вниз. ")
+            + ("σzp, σzg и 0,5σzg построены" if is_pile and not mass else "σzp, σzg, 0,5σzg и σzy построены")
+            + " по граничным значениям таблицы, "
+            "в одном масштабе напряжений. Hc взята из сохранённого расчёта.")
+        self.stress_svg_button.setEnabled(True)
+        self.stress_png_button.setEnabled(True)
+
+    def _save_stress_diagram(self, extension: str) -> None:
+        try:
+            self._show_settlement_table()
+            if self._stress_diagram_svg is None:
+                raise ValueError(self.stress_diagram_note.text())
+            selected = self.settlement_run_combo.currentData()
+            run = self.project.calculation_runs.get(selected, {})
+            snapshot = self.project.calculation_snapshot if selected == "__last__" else run.get("snapshot", {})
+            kind = "свайный фундамент" if snapshot.get("kind") == "pile" else "фундамент"
+            name = f"Эпюры напряжений — {kind} {snapshot.get('foundation_number', '')} — сочетание {snapshot.get('combination', 1)}.{extension}"
+            if snapshot.get("kind") == "pile":
+                mode_label = STRESS_LABELS.get((snapshot.get("settlement_table") or {}).get("stress_mode"), "прежняя методика")
+                name = f"Эпюры — {kind} {snapshot.get('foundation_number', '')} — {mode_label}.{extension}"
+            parent = self.project_path.parent if self.project_path else Path.cwd()
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить эпюры напряжений", str(parent / name),
+                                                 f"{extension.upper()} (*.{extension})")
+            if not path:
+                return
+            target = Path(path)
+            if target.suffix.lower() != f".{extension}":
+                target = target.with_suffix(f".{extension}")
+            if extension == "svg":
+                target.write_text(self._stress_diagram_svg, encoding="utf-8")
+            elif not stress_diagram_image(self._stress_diagram_svg).save(str(target), "PNG"):
+                raise ValueError("Не удалось записать изображение PNG")
+            self.statusBar().showMessage(f"Эпюры сохранены: {target}", 6000)
+        except (ValueError, ArithmeticError, OSError) as exc:
+            QMessageBox.warning(self, "Эпюры не сохранены", str(exc))
+
+    def _open_settlement_table(self, key=None) -> None:
+        self._refresh_settlement_runs(key)
+        self._open_screen("Таблицы осадок")
+
+    def _refresh_settlement_runs(self, preferred_key=None) -> None:
+        if not hasattr(self, "settlement_run_combo"):
+            return
+        combo = self.settlement_run_combo
+        selected = preferred_key if preferred_key is not None else combo.currentData()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for key, run in sorted(self.project.calculation_runs.items()):
+                snapshot = run.get("snapshot", {})
+                number = snapshot.get("foundation_number", "—")
+                mode_label = STRESS_LABELS.get((snapshot.get("settlement_table") or {}).get("stress_mode"), "прежняя методика")
+                label = (f"Свайный №{number} — условный фундамент — {mode_label}" if run.get("kind") == "pile" else
+                         f"Мелкое заложение №{number}, сочетание {snapshot.get('combination', '—')}")
+                combo.addItem(label, key)
+            if not self.project.calculation_runs and self.project.calculation_snapshot:
+                snapshot = self.project.calculation_snapshot
+                combo.addItem(f"Мелкое заложение №{snapshot.get('foundation_number', '—')}, сочетание {snapshot.get('combination', '—')}", "__last__")
+            index = combo.findData(selected)
+            combo.setCurrentIndex(index if index >= 0 else (-1 if preferred_key is not None else 0 if combo.count() else -1))
+        finally:
+            combo.blockSignals(False)
+        self._show_settlement_table()
+
+    def _show_settlement_table(self, *_):
+        if not hasattr(self, "settlement_table"):
+            return
+        self.settlement_table.setRowCount(0)
+        self.settlement_total.clear()
+        self.settlement_geometry.clear()
+        self.stress_diagram_box.setVisible(True)
+        self._clear_stress_diagram()
+        selected = self.settlement_run_combo.currentData()
+        run = self.project.calculation_runs.get(selected, {})
+        snapshot = self.project.calculation_snapshot if selected == "__last__" else run.get("snapshot")
+        if not snapshot:
+            self.settlement_status.setText("Выберите сохранённый расчёт. Для новой таблицы выполните расчёт соответствующего фундамента.")
+            return
+        is_pile = run.get("kind") == "pile" or snapshot.get("kind") == "pile"
+        block = snapshot.get("settlement_table") if is_pile else snapshot
+        if block is None:
+            self.settlement_status.setText("Сохранённый свайный расчёт не содержит таблицы осадки. Выполните расчёт повторно.")
+            return
+        if is_pile and (block.get("stress_mode") not in STRESS_MODES or block.get("method") != settlement_method(block["stress_mode"])):
+            self.settlement_table.setColumnCount(len(settlement_table_headers({"stress_mode": MODE_LECTURE})))
+            self.settlement_table.setHorizontalHeaderLabels(settlement_table_headers({"stress_mode": MODE_LECTURE}))
+            self.settlement_status.setText("Методика свайной осадки изменена: используется формула лекции 5, с. 6. Выполните расчёт повторно.")
+            return
+        try:
+            headers = settlement_table_headers(block)
+            columns = settlement_table_columns(block)
+            rows = settlement_table_display_rows(block)
+        except SettlementTableError as exc:
+            self.settlement_status.setText(str(exc))
+            return
+        if not rows:
+            self.settlement_status.setText(block.get("reason") or "В выбранном расчёте таблица осадки не построена.")
+            return
+        self.settlement_table.setColumnCount(len(headers))
+        self.settlement_table.setHorizontalHeaderLabels(headers)
+        self.settlement_table.setRowCount(len(rows))
+        for row_number, values in enumerate(rows):
+            for column, value in enumerate(values):
+                cell = _item(format_settlement_cell(value, columns[column]))
+                cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.settlement_table.setItem(row_number, column, cell)
+        if is_pile:
+            try:
+                staged = self._project_for_pile_run(
+                    run, self._read_calculation_settings(pile_mode=block["stress_mode"]))
+                stale = not pile_snapshot_is_current(staged, snapshot)
+            except (ValueError, ArithmeticError):
+                stale = True
+            geometry = block.get("geometry", {})
+            def value(key):
+                number = geometry.get(key)
+                return "—" if number is None else f"{Decimal(str(number)):.3f}".replace(".", ",")
+            weights = block.get("weight_breakdown") or {}
+            weight_note = ""
+            if weights:
+                def weight(key):
+                    return f"{Decimal(weights[key]):.3f}".replace(".", ",")
+                def concrete_weight(key):
+                    total = sum((Decimal(row["concrete_weight_kn"]) for row in weights[key]), Decimal(0))
+                    return f"{total:.3f}".replace(".", ",")
+                weight_note = (f" Грунт: {weight('soil_weight_kn')} кН; замещение грунта сваями: "
+                               f"{weight('pile_replacement_kn')} кН; ростверком: {weight('cap_replacement_kn')} кН. "
+                               f"Собственный вес железобетона свай: {concrete_weight('pile_segments')} кН; "
+                               f"ростверка: {concrete_weight('cap_segments')} кН. "
+                               "В добавке к массиву вычтен вес замещённого грунта.")
+            self.settlement_geometry.setText(
+                f"Условный фундамент: b × l = {value('width_m')} × {value('length_m')} м; "
+                f"A = {value('area_m2')} м²; глубина подошвы = {value('base_depth_m')} м. "
+                f"Средний угол φ = {value('phi_average_deg')}°; расширение c = {value('spread_c_m')} м; "
+                f"давление p = {value('pressure_kpa')} кПа."
+                + (f" Для поиска Hc: p−σzg,0 = {value('hc_pressure_kpa')} кПа. "
+                   "Сравнительная схема; разгрузка реального котлована не моделируется." + weight_note
+                   if block.get("stress_mode") == MODE_MASS else ""))
+        else:
+            stale = snapshot.get("input_hash") != input_fingerprint(self.project, run.get("settings", self.project.calculation_settings))
+        self._show_stress_diagram(snapshot, run.get("settings", self.project.calculation_settings),
+                                  stale=stale, is_pile=is_pile)
+        self.settlement_status.setText(
+            ("Сохранённые данные изменились; требуется пересчёт. " if stale else "")
+            + ("zᵢ отсчитывается от подошвы условного фундамента на глубине острия свай. " if is_pile else "zᵢ отсчитывается от подошвы. ")
+            + "Средние напряжения относятся к слою над соответствующей отметкой; при z = 0 средние не определены."
+            + (" " + settlement_hc_description(block) + ". " + block.get("reason", "") if is_pile else
+               " σzp=α·p от полного давления; Δs=0,8·(σzp ср−σzy ср)·h/E. "
+               + (block.get("settlement") or {}).get("reason", "")))
+        total_quantity = (block.get("settlement") or {}).get("total")
+        if total_quantity is None:
+            label = ("Hc не принята; итоговая осадка не рассчитана" if is_pile and block.get("hc") is None
+                     else "Итоговая осадка не рассчитана")
+            raw_total = (block.get("settlement") or {}).get("raw_total")
+            if raw_total is not None:
+                raw_value = Quantity.from_dict(raw_total).to("m").value
+                raw_label = f"{raw_value:.6f}".replace(".", ",")
+                label += f". Алгебраическая сумма по таблице: {raw_label} м; итоговая осадка не принята"
+            self.settlement_total.setText(label)
+        else:
+            total = Quantity.from_dict(total_quantity).to("m").value
+            label = f"Осадка s = {total:.6f} м".replace(".", ",")
+            if is_pile:
+                hc = block.get("hc")
+                if hc:
+                    label += f" при принятой Hc = {Quantity.from_dict(hc).to('m').value} м".replace(".", ",")
+                label += ". Проверка допустимой осадки не выполнена."
+            self.settlement_total.setText(label)
 
     def _catalog_schemes_page(self) -> QWidget:
         page, layout = self._page("Справочник схем и нагрузок")
@@ -959,15 +1231,25 @@ class MainWindow(QMainWindow):
         lines = []
         for key, run in sorted(runs.items()):
             data = run["snapshot"]
-            stale = data.get("input_hash") != input_fingerprint(self.project, run.get("settings", {}))
+            stale = (not pile_snapshot_is_current(self._project_for_pile_run(run), data) if run.get("kind") == "pile"
+                     else data.get("input_hash") != input_fingerprint(self.project, run.get("settings", {})))
             if run.get("kind") == "pile":
                 if data.get("pile"):
-                    lines.append(f"{key}: {len(data['layout'])} свай по {data['pile']['length_m']} м, "
+                    result_status = "; частичный расчёт, есть незавершённые проверки" if data.get("calculation_status") == "partial" else ""
+                    lines.append(f"{key} — {STRESS_LABELS.get((data.get('settlement_table') or {}).get('stress_mode'), 'прежняя методика')}: {len(data['layout'])} свай по {data['pile']['length_m']} м, "
                                  f"грунт острия №{data['pile']['tip_soil_number']}, "
-                                 f"Fd={data['pile']['Fd_kn']} кН; {'требуется пересчёт' if stale else 'актуально'}")
+                                 f"Fd={data['pile']['Fd_kn']} кН; {'требуется пересчёт' if stale else 'актуально'}{result_status}")
+                    settlement = data.get("settlement_table") or {}
+                    total = (settlement.get("settlement") or {}).get("total")
+                    if total is None:
+                        lines.append("Итоговая осадка свайного фундамента не рассчитана. " + settlement.get("reason", ""))
+                    else:
+                        lines.append(f"Численная осадка свайного фундамента: {Quantity.from_dict(total).to('m').value} м; проверка допустимой осадки не выполнена.")
                 else:
                     lines.append(f"{key}: Fd={data['Fd_kn']} кН (старый расчёт одиночной сваи); "
                                  f"{'требуется пересчёт' if stale else 'актуально'}")
+                if run.get("last_error"):
+                    lines.append(f"Последняя попытка расчёта не выполнена: {run['last_error']}")
                 continue
             lines.extend((f"{key}: {'требуется пересчёт' if stale else 'актуально'}",
                 f"Расчётное сопротивление (R)={data['R']['value']} кПа; "
@@ -975,9 +1257,12 @@ class MainWindow(QMainWindow):
                 f"условие p≤R: {'да' if data['mean_pressure_ok'] else 'нет'}; "
                 f"отрыв подошвы: {'да' if data['pressure']['uplift'] else 'нет'}"))
             if data.get("settlement"):
+                total = data["settlement"].get("total")
+                settlement_text = (f"осадка фундамента (s)={total['value']} м" if total is not None
+                                   else "итоговая осадка не принята; " + data["settlement"].get("reason", ""))
                 lines.append(
                     f"Глубина сжимаемой толщи (Hc)={data['hc']['depth']['value']} м; "
-                    f"осадка фундамента (s)={data['settlement']['total']['value']} м"
+                    + settlement_text
                 )
             lines.extend(data.get("warnings", []))
             lines.append("")
@@ -986,13 +1271,20 @@ class MainWindow(QMainWindow):
     def _refresh_report_runs(self):
         selected = self.report_run_combo.currentData()
         self.report_run_combo.clear()
-        for key in sorted(self.project.calculation_runs):
-            self.report_run_combo.addItem(key, key)
+        if self._pile_selected_numbers:
+            self.report_run_combo.addItem("Все отмеченные свайные фундаменты — выбранный вариант", "all_piles")
+        for key, run in sorted(self.project.calculation_runs.items()):
+            label = key
+            if run.get("kind") == "pile":
+                mode = (run.get("snapshot", {}).get("settlement_table") or {}).get("stress_mode")
+                label += " — " + STRESS_LABELS.get(mode, "прежняя методика")
+            self.report_run_combo.addItem(label, key)
         if not self.project.calculation_runs and self.project.calculation_snapshot:
             self.report_run_combo.addItem(self.project.calculation_snapshot.get("load_key", "последний"), "__last__")
         index = self.report_run_combo.findData(selected)
         if index >= 0:
             self.report_run_combo.setCurrentIndex(index)
+        self._refresh_settlement_runs()
 
     def _project_for_report(self) -> Project:
         selected = self.report_run_combo.currentData()
@@ -1148,18 +1440,21 @@ class MainWindow(QMainWindow):
 
     def _pile_page(self) -> QWidget:
         page, layout = self._page("Подбор свайного куста под ростверком")
-        note = QLabel("Последовательность по лекции: выбрать тип сваи и способ определения несущей способности, подобрать число и план свай, затем проверить осевые усилия. Пока численно поддержан только табличный расчёт забивной висячей сваи. Ростверк толщиной 0,5 м получает размеры от выбранного столбчатого фундамента; в кусте не более 6 свай. Расчёт по II группе предельных состояний здесь не выполняется.")
+        note = QLabel("Отметьте фундаменты для свайного расчёта по ПЗ. Используется первое сочетание задания с переводом 1 тс = 10 кН. Для куста Nᵢ = N/n + M·yᵢ/Σyⱼ² и Pдоп = Fд/1,4. Начальная длина — 6 м; при удлинении сечение сохраняется, число свай не превышает 6. Для одной сваи под лентой выводится вертикальная часть расчёта; учёт момента остаётся открытым. Для осадки доступны два варианта: по лекции 5, с. 6 и сравнительный с весом массива и вычетом σzg,0. Результаты вариантов сохраняются отдельно. Сравнительный вариант не является полным расчётом по СП и не моделирует реальный котлован. Эпюры и схема по числу свай строятся автоматически в таблице осадки. Профиль поиска Hc и шаг — общие; ручная Hc необязательна.")
         note.setObjectName("Hint")
         note.setWordWrap(True)
         layout.addWidget(note)
+        self._pile_selected_numbers = set()
+        self.pile_foundations_table = QTableWidget(0, 2)
+        self.pile_foundations_table.setHorizontalHeaderLabels(["Рассчитать", "Фундамент"])
+        self.pile_foundations_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.pile_foundations_table.setMaximumHeight(160)
+        self.pile_foundations_table.itemChanged.connect(self._pile_selection_changed)
+        layout.addWidget(self.pile_foundations_table)
         form = QFormLayout()
-        self.pile_foundation = QSpinBox()
-        self.pile_foundation.setRange(1, 999)
-        _form_row(form, "Номер фундамента для ростверка", self.pile_foundation)
-        self.pile_target_soil = QLineEdit()
-        self.pile_target_soil.setPlaceholderText("автоматический подбор, если пусто")
-        _form_row(form, "Грунт для острия, №", self.pile_target_soil,
-                  "По лекции сначала выбирают несущий слой. Если номер задан, принимаются только длины с остриём в этом слое.")
+        self.pile_foundation = QComboBox()
+        self.pile_foundation.currentIndexChanged.connect(self._pile_foundation_changed)
+        _form_row(form, "Нагрузки фундамента", self.pile_foundation)
         self.pile_type = QComboBox()
         for label, value in (("Забивная висячая (расчёт доступен)", "driven_hanging"),
                              ("Забивная свая-стойка", "driven_end_bearing"),
@@ -1171,79 +1466,267 @@ class MainWindow(QMainWindow):
                              ("По испытаниям", "tests"), ("По статическому зондированию", "cpt")):
             self.pile_capacity_method.addItem(label, value)
         _form_row(form, "Метод несущей способности", self.pile_capacity_method)
-        self.pile_design_fields = {}
-        for combination in (1, 2):
-            for symbol, label, unit in (("N", "N", "тс"), ("M", "Mᵧ", "тс·м"),
-                                        ("Mx", "Mₓ", "тс·м"), ("T", "T", "тс")):
-                field = QLineEdit()
-                field.setPlaceholderText("0" if symbol != "N" else "обязательно")
-                _form_row(form, f"{label} I группы, {combination}-е сочетание, {unit}", field,
-                          "Расчётное усилие I группы на обрезе ростверка; не подменяется NII, MII, TII из задания.")
-                self.pile_design_fields[(combination, symbol)] = field
+        self.pile_settlement_stress_mode = QComboBox()
+        for mode in STRESS_MODES:
+            self.pile_settlement_stress_mode.addItem(STRESS_LABELS[mode], mode)
+        _form_row(form, "Собственный вес и вариант осадки", self.pile_settlement_stress_mode,
+                  "Вариант с весом условного массива учитывает грунт, сваи и ростверк; первый вариант использует только N/A.")
+        self.pile_concrete_unit_weight_kn_m3 = QLineEdit("25")
+        _form_row(form, "Удельный вес железобетона γb, кН/м³", self.pile_concrete_unit_weight_kn_m3,
+                  "Используется только во втором варианте. Ниже УГВ из γb вычитается удельный вес воды; объём ростверка берётся по его фактическим размерам.")
+        self.pile_settlement_formula_note = QLabel()
+        self.pile_settlement_formula_note.setWordWrap(True)
+        _form_row(form, "Формула осадки", self.pile_settlement_formula_note)
+        self.pile_settlement_stress_mode.currentIndexChanged.connect(self._pile_settlement_mode_changed)
+        self._pile_settlement_mode_changed()
         layout.addLayout(form)
-        button = QPushButton("Предварительно подобрать сваи по осевой нагрузке")
+        self.pile_assignment_loads = QTableWidget(0, 6)
+        self.pile_assignment_loads.setHorizontalHeaderLabels([
+            "Сочетание", "N, тс", "M, тс·м", "T, тс", "N, кН", "M, кН·м"])
+        self.pile_assignment_loads.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.pile_assignment_loads.setMaximumHeight(140)
+        layout.addWidget(self.pile_assignment_loads)
+        self.pile_load_source = QLabel()
+        self.pile_load_source.setWordWrap(True)
+        layout.addWidget(self.pile_load_source)
+        button = QPushButton("Рассчитать отмеченные свайные фундаменты")
         button.clicked.connect(self._calculate_pile)
         layout.addWidget(button)
+        settlement_button = QPushButton("Открыть таблицу осадки свайного фундамента")
+        settlement_button.clicked.connect(lambda: self._open_settlement_table(self._current_pile_key(self.pile_foundation.currentData())))
+        layout.addWidget(settlement_button)
         self.pile_status = self._inline_status()
         layout.addWidget(self.pile_status)
         self.pile_result = QTextBrowser()
         layout.addWidget(self.pile_result, 1)
         return page
 
+    def _current_pile_key(self, number):
+        return pile_run_key(number, self.pile_settlement_stress_mode.currentData() or MODE_LECTURE)
+
+    def _project_for_pile_run(self, run, current_settings=None):
+        settings = dict(self.project.calculation_settings if current_settings is None else current_settings)
+        mode = ((run.get("snapshot") or {}).get("settlement_table") or {}).get("stress_mode")
+        if mode in STRESS_MODES:
+            settings["pile_settlement_stress_mode"] = mode
+        return replace(self.project, calculation_settings=settings)
+
+    def _pile_settlement_mode_changed(self, *_):
+        mass = self.pile_settlement_stress_mode.currentData() == MODE_MASS
+        self.pile_concrete_unit_weight_kn_m3.setEnabled(mass)
+        self.pile_settlement_formula_note.setText(
+            "Сравнительный вариант: p=(N+Gусл)/A; σzp=αp; σzy=α·σzg,0; "
+            "s=0,8·Σ((σzp,ср−σzy,ср)·h/E). Hc ищется по σzp−σzy. "
+            "Вес грунта и замещение его железобетоном учитываются отдельно; "
+            "реальный котлован не моделируется, слагаемое с Ee не включено. "
+            "Это не полный расчёт по СП 24, п. 7.4.9."
+            if mass else "s = 0,8·Σ(σzp,ср·h/E); σzp = α·N/Aусл. Лекция 5, с. 6; разгрузка котлована отдельно не рассматривается.")
+        if getattr(self, "_loading_forms", True) or not hasattr(self, "pile_result"):
+            return
+        self._show_pile_result(self.pile_foundation.currentData())
+        self._refresh_report_runs()
+        self._refresh_settlement_runs(self._current_pile_key(self.pile_foundation.currentData()))
+
+    def _pile_foundation_changed(self, *_):
+        self._show_pile_assignment_loads()
+        self._show_pile_result(self.pile_foundation.currentData())
+
+    def _show_pile_assignment_loads(self) -> None:
+        self.pile_assignment_loads.setRowCount(0)
+        number = self.pile_foundation.currentData()
+        if number is None:
+            self.pile_load_source.setText("Выберите фундаменты в исходных данных.")
+            return
+        staged = replace(self.project, scheme_number=self.scheme_spin.value(),
+                         scheme_variant=self.variant_combo.currentData())
+        try:
+            cases = assignment_load_cases(staged, self._active_catalog(), number)
+            sources = []
+            for case in cases:
+                values = (case["combination"], Decimal(str(case["N_kn"])) / 10,
+                          Decimal(str(case["M_knm"])) / 10,
+                          "—" if case["T_kn"] is None else Decimal(str(case["T_kn"])) / 10,
+                          case["N_kn"], case["M_knm"])
+                row = self.pile_assignment_loads.rowCount()
+                self.pile_assignment_loads.insertRow(row)
+                for column, value in enumerate(values):
+                    cell = _item(str(value))
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.pile_assignment_loads.setItem(row, column, cell)
+                sources.append(str(case["load_source"]))
+            self.pile_load_source.setText("Источник: " + "; ".join(dict.fromkeys(sources)) +
+                                          ". Используется первое сочетание; принят перевод 1 тс = 10 кН.")
+        except (ValueError, KeyError, ArithmeticError) as exc:
+            self.pile_load_source.setText(f"Нагрузки задания недоступны: {exc}")
+
+    def _pile_selection_changed(self, *_):
+        self._pile_selected_numbers = {
+            int(self.pile_foundations_table.item(row, 1).text())
+            for row in range(self.pile_foundations_table.rowCount())
+            if self.pile_foundations_table.item(row, 0).checkState() == Qt.CheckState.Checked}
+        if hasattr(self, "report_run_combo"):
+            self._refresh_report_runs()
+
+    def _refresh_pile_foundations(self) -> None:
+        available = []
+        for row in range(self.foundations_table.rowCount()):
+            text = self._table_text(self.foundations_table, row, 0)
+            if text.isdigit():
+                available.append(int(text))
+        available = sorted(set(available))
+        current = self.pile_foundation.currentData()
+        self._pile_selected_numbers.intersection_update(available)
+        self.pile_foundations_table.blockSignals(True)
+        self.pile_foundation.blockSignals(True)
+        try:
+            self.pile_foundations_table.setRowCount(0)
+            self.pile_foundation.clear()
+            for number in available:
+                row = self.pile_foundations_table.rowCount()
+                self.pile_foundations_table.insertRow(row)
+                check = _item("")
+                check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                check.setCheckState(Qt.CheckState.Checked if number in self._pile_selected_numbers else Qt.CheckState.Unchecked)
+                self.pile_foundations_table.setItem(row, 0, check)
+                label = _item(str(number))
+                label.setFlags(label.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.pile_foundations_table.setItem(row, 1, label)
+                self.pile_foundation.addItem(f"Фундамент №{number}", number)
+            index = self.pile_foundation.findData(current)
+            self.pile_foundation.setCurrentIndex(index if index >= 0 else (0 if available else -1))
+        finally:
+            self.pile_foundations_table.blockSignals(False)
+            self.pile_foundation.blockSignals(False)
+        self._pile_foundation_changed()
+
+    def _show_pile_result(self, foundation_number) -> None:
+        run = self.project.calculation_runs.get(self._current_pile_key(foundation_number), {})
+        snapshot = run.get("snapshot", {})
+        if not snapshot.get("pile"):
+            self.pile_result.setPlainText("Для этого фундамента расчёт свайного куста ещё не выполнен.")
+            return
+        if snapshot.get("calculation_method") != PILE_CALCULATION_METHOD:
+            self.pile_result.setPlainText("Сохранённый расчёт выполнен по прежней методике. Требуется пересчёт по ПЗ.")
+            return
+        pile = snapshot["pile"]
+        try:
+            staged_project = replace(self.project, calculation_settings=self._read_calculation_settings())
+            stale = not pile_snapshot_is_current(staged_project, snapshot)
+        except (ValueError, ArithmeticError):
+            stale = True
+        partial = snapshot.get("calculation_status") == "partial"
+        single = len(snapshot["layout"]) == 1
+        rows = "".join(f"<tr><td>{row['length_m']}</td><td>{row.get('tip_soil_number', '—')}</td><td>{Decimal(row['Fd_kn']):.3f}</td><td>{escape(row['reason'])}</td></tr>"
+                       if row.get("Fd_kn") is not None else
+                       f"<tr><td>{row['length_m']}</td><td>—</td><td>—</td><td>{escape(row['reason'])}</td></tr>"
+                       for row in snapshot["iterations"])
+        cases = "".join(f"<li>Первое сочетание: Nmax={Decimal(case['max_N_kn']):.2f} кН, Nmin={Decimal(case['min_N_kn']):.2f} кН; "
+                        f"{'вертикальная часть' if single else 'проверка усилий'}: {'выполнено' if case['axial_ok'] else 'не выполнено'}</li>"
+                        for case in snapshot["loads"])
+        notes = [check.get("reason", "") for check in snapshot.get("checks", {}).values()
+                 if check.get("status") in ("not_calculated", "not_checked") and check.get("reason")]
+        notes.extend(snapshot.get("warnings", []))
+        notes_html = "".join(f"<p>{escape(str(note))}</p>" for note in dict.fromkeys(notes))
+        settlement = snapshot.get("settlement_table") or {}
+        total_quantity = (settlement.get("settlement") or {}).get("total")
+        resistance_block = snapshot.get("conditional_resistance") or {}
+        resistance_html = ""
+        if resistance_block.get("R"):
+            resistance_html = (f"<p>Расчётное сопротивление под условной подошвой R="
+                               f"{Decimal(resistance_block['R']['value']):.3f} кПа; "
+                               f"p={Decimal(resistance_block['pressure']['value']):.3f} кПа. "
+                               f"Условие p≤R: {'выполнено' if resistance_block['status'] == 'pass' else 'не выполнено'}.</p>")
+        elif resistance_block:
+            resistance_html = "<p>R условной подошвы: " + escape(resistance_block.get("reason", "не рассчитано")) + "</p>"
+        weights = settlement.get("weight_breakdown") or {}
+        if weights:
+            resistance_html += (f"<p>Собственный вес условного массива: {Decimal(weights['total_weight_kn']):.3f} кН; "
+                                f"грунт: {Decimal(weights['soil_weight_kn']):.3f} кН; "
+                                f"добавка от замещения грунта сваями: {Decimal(weights['pile_replacement_kn']):.3f} кН; "
+                                f"ростверком: {Decimal(weights['cap_replacement_kn']):.3f} кН.</p>")
+        if total_quantity is None:
+            settlement_html = "<p><b>Итоговая осадка не рассчитана.</b> " + escape(settlement.get("reason") or "Принятая Hc для осадки не задана.") + "</p>"
+        else:
+            total = Quantity.from_dict(total_quantity).to("m").value
+            settlement_html = f"<p>Осадка: {total:.6f} м. {escape(settlement_hc_description(settlement))}. Проверка допустимой осадки не выполнена.</p>"
+        self.pile_result.setHtml(
+            f"<h2>Фундамент №{foundation_number}: {len(snapshot['layout'])} свай длиной {pile['length_m']} м</h2>"
+            f"<p>{escape(STRESS_LABELS.get(settlement.get('stress_mode'), 'Прежняя методика осадки'))}.</p>"
+            f"<p>{'Требуется пересчёт' if stale else 'Сохранённый результат актуален'}.</p>"
+            + ("<p><b>Частичный расчёт. Окончательный вывод о принятии фундамента не выполнен.</b></p>" if partial else "")
+            + (f"<p>Последняя попытка: {escape(run['last_error'])}</p>" if run.get("last_error") else "")
+            + f"<p>Предварительное число свай: {snapshot.get('preliminary_pile_count', 'не сохранено')}.</p>"
+            f"<p>F<sub>d</sub>={Decimal(pile['Fd_kn']):.2f} кН; допускаемая нагрузка Pдоп={Decimal(pile['allowable_kn']):.2f} кН; острие на {pile['tip_depth_m']} м в грунте №{pile['tip_soil_number']}.</p>"
+            f"<p>Ростверк: {snapshot['cap']['width_m']} × {snapshot['cap']['length_m']} × 0,5 м.</p><ul>{cases}</ul>"
+            f"<table border='1' cellpadding='5'><tr><th>Длина, м</th><th>Грунт острия</th><th>Fd, кН</th><th>Решение</th></tr>{rows}</table>"
+            + notes_html
+            + ("<p>Проверена вертикальная нагрузка N ≤ Pдоп = Fд/1,4.</p>" if single else
+               "<p>Проверка: Nᵢ = N/n + M·yᵢ/Σyⱼ² ≤ Pдоп = Fд/1,4.</p>")
+            + resistance_html + settlement_html)
+
     def _calculate_pile(self) -> None:
         try:
             self._forms_to_project()
             self._require_geology_confirmation()
             settings = self.project.calculation_settings
-            design_loads = {}
-            for combination in (1, 2):
-                design_loads[combination] = {}
-                for symbol, field_name, unit in (("N", "N_I_kn", "kN"), ("M", "M_I_knm", "kN*m"),
-                                                 ("Mx", "Mx_I_knm", "kN*m"), ("T", "T_I_kn", "kN")):
-                    raw = self.pile_design_fields[(combination, symbol)].text().strip()
-                    if symbol == "N" and not raw:
-                        raise PileInputError(f"Введите NI для сочетания {combination}")
-                    source_unit = "tf*m" if symbol in ("M", "Mx") else "tf"
-                    design_loads[combination][field_name] = Quantity.of(raw.replace(",", ".") if raw else "0", source_unit).to(unit, self.project.unit_conversions).value
-            pile_snapshot = design_pile_group(
-                self.project, self._active_catalog(), self.pile_foundation.value(), design_loads,
-                PileGroupSettings(initial_length_m=Decimal(settings["pile_length_m"]),
-                                  pile_type=settings["pile_type"], capacity_method=settings["pile_capacity_method"],
-                                  target_tip_soil_number=settings["pile_target_soil_number"],
-                                  max_length_m=Decimal(settings["pile_max_length_m"]),
-                                  length_step_m=Decimal(settings["pile_length_step_m"]),
-                                  cap_unit_weight_kn_m3=Decimal(settings["pile_cap_unit_weight_kn_m3"]),
-                                  cap_weight_factor_i=Decimal(settings["pile_cap_weight_factor_i"]),
-                                  backfill_weight_factor_i=Decimal(settings["pile_backfill_weight_factor_i"]),
-                                  pile_weight_factor_i=Decimal(settings["pile_self_weight_factor_i"]),
-                                  gamma_n=Decimal(settings["pile_gamma_n"])),
-                pile_gamma_c=Decimal(settings["pile_gamma_c"]),
-            )
-            pile_snapshot["input_hash"] = input_fingerprint(self.project)
-            self.project.calculation_runs[f"pile:{self.pile_foundation.value()}"] = {
-                "snapshot": pile_snapshot, "settings": dict(settings), "kind": "pile"}
+            if not self._pile_selected_numbers:
+                raise PileInputError("Отметьте хотя бы один фундамент для свайного расчёта")
             self._capture_catalog_snapshot()
+            completed, partial, settlement_pending, errors = [], [], [], []
+            resistance_failed, resistance_pending = [], []
+            for number in sorted(self._pile_selected_numbers):
+                try:
+                    pile_snapshot = design_pile_group(
+                        self.project, self._active_catalog(), number,
+                        PileGroupSettings(initial_length_m=Decimal(settings["pile_length_m"]),
+                                          pile_type=settings["pile_type"], capacity_method=settings["pile_capacity_method"],
+                                          length_step_m=Decimal(settings["pile_length_step_m"]),
+                                          spacing_m=Decimal(settings["pile_spacing_m"])),
+                        pile_gamma_c=Decimal(settings["pile_gamma_c"]))
+                    pile_snapshot["input_hash"] = pile_input_fingerprint(self.project, number)
+                    pile_snapshot["input_hash_kind"] = PILE_INPUT_HASH_KIND
+                    self.project.calculation_runs[self._current_pile_key(number)] = {
+                        "snapshot": pile_snapshot, "settings": dict(settings), "kind": "pile"}
+                    (partial if pile_snapshot.get("calculation_status") == "partial" else completed).append(number)
+                    if (pile_snapshot.get("settlement_table") or {}).get("status") != "calculated":
+                        settlement_pending.append(number)
+                    resistance_status = (pile_snapshot.get("conditional_resistance") or {}).get("status")
+                    if resistance_status == "fail":
+                        resistance_failed.append(number)
+                    elif resistance_status not in ("pass",):
+                        resistance_pending.append(number)
+                except (ValueError, PileInputError, ArithmeticError) as exc:
+                    errors.append(f"Фундамент №{number}: {exc}")
+                    old_run = self.project.calculation_runs.get(self._current_pile_key(number))
+                    if old_run is not None:
+                        old_run["last_error"] = str(exc)
             self._refresh_report_runs()
-            pile = pile_snapshot["pile"]
-            rows = "".join(f"<tr><td>{row['length_m']}</td><td>{row.get('tip_soil_number', '—')}</td><td>{row.get('Fd_kn', '—')}</td><td>{escape(row['reason'])}</td></tr>" for row in pile_snapshot["iterations"])
-            cases = "".join(f"<li>{case['combination']}-е сочетание: Nmax={Decimal(case['max_N_kn']):.2f} кН, Nmin={Decimal(case['min_N_kn']):.2f} кН; {'выполнено' if case['axial_ok'] else 'не выполнено'}</li>" for case in pile_snapshot["loads"])
-            self.pile_result.setHtml(
-                f"<h2>{len(pile_snapshot['layout'])} сваи длиной {pile['length_m']} м</h2>"
-                f"<p>Предварительное число свай по лекции: {pile_snapshot['preliminary_pile_count']}; "
-                "окончательная схема принята после проверки усилий в каждой свае.</p>"
-                f"<p>F<sub>d</sub>={Decimal(pile['Fd_kn']):.2f} кН; допускаемая нагрузка={Decimal(pile['allowable_kn']):.2f} кН; острие на {pile['tip_depth_m']} м в грунте №{pile['tip_soil_number']}.</p>"
-                f"<p>Ростверк: {pile_snapshot['cap']['width_m']} × {pile_snapshot['cap']['length_m']} × 0,5 м. {cases}</p>"
-                f"<table border='1' cellpadding='5'><tr><th>Длина, м</th><th>Грунт острия</th><th>Fd, кН</th><th>Решение</th></tr>{rows}</table>"
-                "<p>Распределение осевых усилий предварительное. Расчёт по II группе предельных состояний не выполняется. Остальные непроверенные условия указаны в отчёте.</p>"
-            )
-            self._set_inline_status(self.pile_status, "Предварительный подбор куста выполнен", "success")
-        except (ValueError, PileInputError) as exc:
-            self.pile_result.clear()
+            self._show_pile_result(self.pile_foundation.currentData())
+            calculated = completed + partial
+            if calculated:
+                viewed = self.pile_foundation.currentData()
+                self._refresh_settlement_runs(self._current_pile_key(viewed if viewed in calculated else calculated[0]))
+            messages = []
+            if completed:
+                messages.append(f"Проверка осевых усилий свай выполнена: {', '.join(map(str, completed))}.")
+            if partial:
+                messages.append(f"Частично рассчитаны фундаменты: {', '.join(map(str, partial))}. Незавершённые проверки указаны в результате.")
+            if settlement_pending:
+                messages.append(f"Итоговая осадка не рассчитана: {', '.join(map(str, settlement_pending))}. Причина указана в таблице осадки.")
+            if resistance_failed:
+                messages.append(f"Условие p≤R под условной подошвой не выполнено: {', '.join(map(str, resistance_failed))}.")
+            if resistance_pending:
+                messages.append(f"R под условной подошвой не рассчитано: {', '.join(map(str, resistance_pending))}. Причина указана в результате.")
+            text = "\n".join(messages) or "Расчёты не выполнены."
+            if errors:
+                text += "\n" + "\n".join(errors)
+            self._set_inline_status(self.pile_status, text, "error" if errors or resistance_failed else "info" if partial or settlement_pending or resistance_pending else "success")
+        except (ValueError, PileInputError, ArithmeticError) as exc:
             self._set_inline_status(self.pile_status, str(exc), "error")
 
     def _settings_page(self) -> QWidget:
         page, layout = self._page("Настройки")
-        layout.addWidget(QLabel("Версия приложения: 0.3.1"))
+        layout.addWidget(QLabel(f"Версия приложения: {__version__}"))
         layout.addWidget(QLabel("Редакция нормативного документа: СП 22.13330.2016 из материалов проекта"))
         layout.addWidget(QLabel(f"Личный справочник: {self.catalog.path}"))
         layout.addWidget(QLabel("Переносимый проект содержит снимки использованных записей справочника."))
@@ -1255,7 +1738,7 @@ class MainWindow(QMainWindow):
         self.unit_mpa_to_kpa = QLineEdit()
         self.unit_density = QLineEdit()
         _form_row(units_form, "Тонна-сила в килоньютонах, кН/тс", self.unit_tf_to_kn,
-                  "Коэффициент перевода нагрузок из таблицы задания. Допустимо учебное округление 9,8 или 10.")
+                  "Перевод для мелкого заложения. В свайном расчёте по ПЗ всегда принято 1 тс = 10 кН.")
         _form_row(units_form, "Ускорение свободного падения (g), м/с²", self.unit_gravity,
                   "Используется для перехода от плотности ρ к удельному весу γ.")
         _form_row(units_form, "Миллиметры в метры, м/мм", self.unit_mm_to_m)
@@ -1264,7 +1747,7 @@ class MainWindow(QMainWindow):
         reset_units = QPushButton("Вернуть точные значения SI")
         reset_units.clicked.connect(self._reset_unit_conversions)
         units_form.addRow(reset_units)
-        unit_note = QLabel("Для учебного округления можно задать 1 тс = 9,8 кН или 10 кН. Выбранные значения сохраняются в .oifproj и попадают в трассировку расчёта.")
+        unit_note = QLabel("Для мелкого заложения можно задать учебное округление 1 тс = 9,8 кН или 10 кН. В свайном расчёте по ПЗ используется постоянный перевод 1 тс = 10 кН. Настройки сохраняются в .oifproj.")
         unit_note.setWordWrap(True)
         units_form.addRow(unit_note)
         layout.addWidget(units_box)
@@ -1280,31 +1763,21 @@ class MainWindow(QMainWindow):
         pile_form = QFormLayout(pile_box)
         self.pile_side_m = QLineEdit("0.3")
         self.pile_length_m = QLineEdit("6")
-        self.pile_max_length_m = QLineEdit("12")
         self.pile_length_step_m = QLineEdit("1")
-        self.pile_cap_unit_weight_kn_m3 = QLineEdit("25")
-        self.pile_cap_weight_factor_i = QLineEdit("1.1")
-        self.pile_backfill_weight_factor_i = QLineEdit("1.15")
-        self.pile_self_weight_factor_i = QLineEdit("1.1")
-        self.pile_gamma_n = QLineEdit("1")
+        self.pile_spacing_m = QLineEdit("1")
         _form_row(pile_form, "Сторона квадратной сваи, м", self.pile_side_m, "По умолчанию 300 × 300 мм.")
         _form_row(pile_form, "Начальная длина сваи, м", self.pile_length_m, "По указанию преподавателя не менее 6 м.")
-        _form_row(pile_form, "Предельная перебираемая длина, м", self.pile_max_length_m,
-                  "Для сваи 300 × 300 мм длины свыше 12 м требуют подтверждения марки; программа не экстраполирует геологию.")
         _form_row(pile_form, "Шаг перебора длины, м", self.pile_length_step_m,
-                  "Учебный шаг перебора. Фактически доступные длины нужно сверить с выбранной маркой сваи.")
-        _form_row(pile_form, "Удельный вес бетона ростверка, кН/м³", self.pile_cap_unit_weight_kn_m3)
-        _form_row(pile_form, "Коэффициент веса ростверка для I группы", self.pile_cap_weight_factor_i,
-                  "По СП 20, таблица 7.1, для железобетона обычно 1,1.")
-        _form_row(pile_form, "Коэффициент веса обратной засыпки для I группы", self.pile_backfill_weight_factor_i,
-                  "По СП 20, таблица 7.1, для обратной засыпки 1,15.")
-        _form_row(pile_form, "Коэффициент собственного веса сваи для I группы", self.pile_self_weight_factor_i,
-                  "Собственный вес сваи добавляется к усилию на её стволе по примечанию 2 к п. 7.1.11 СП 24.")
-        _form_row(pile_form, "Коэффициент надёжности по ответственности (γn)", self.pile_gamma_n,
-                  "По умолчанию 1,0; при другом уровне ответственности задайте требуемое значение.")
+                  "Принятый шаг подбора — 1 м; при удлинении грунт острия и боковое сопротивление пересчитываются.")
+        _form_row(pile_form, "Расстояние между осями свай, м", self.pile_spacing_m,
+                  "В примере ПЗ принято 1 м; расстояние должно быть не меньше трёх сторон сваи.")
         self.pile_gamma_c = QLineEdit("1.2")
         _form_row(pile_form, "Коэффициент условий работы сваи (γc)", self.pile_gamma_c,
                   "По заданию преподавателя по умолчанию 1,2. Значение можно изменить; оно сохраняется в проекте и выводится в отчёте.")
+        self.pile_hc_m = QLineEdit()
+        self.pile_hc_m.setPlaceholderText("автоматически по профилю проекта")
+        _form_row(pile_form, "Минимальная Hc свай вручную, м", self.pile_hc_m,
+                  "Пустое поле — поиск Hc как для мелкого заложения. Ручное значение округляется по глубине до нижней границы целого элементарного слоя.")
         layout.addWidget(pile_box)
         layout.addStretch()
         return page
@@ -1339,6 +1812,12 @@ class MainWindow(QMainWindow):
         excel = QPushButton("Сохранить Excel"); excel.clicked.connect(self._export_excel)
         row.addWidget(word); row.addWidget(excel)
         layout.addLayout(row)
+        pz_word = QPushButton("Сохранить единую ПЗ Word")
+        pz_word.clicked.connect(self._export_pz_word)
+        layout.addWidget(pz_word)
+        pz_note = QLabel("Единая ПЗ включает рассчитанные выбранные фундаменты: исходные данные, мелкое заложение, сваи, собственный вес, формулы, таблицы осадок и эпюры.")
+        pz_note.setWordWrap(True)
+        layout.addWidget(pz_note)
         self.report_status = self._inline_status()
         layout.addWidget(self.report_status)
         export_note = QLabel("Экспорт доступен после расчёта. При изменении исходных данных программа потребует повторный расчёт.")
@@ -1633,6 +2112,7 @@ class MainWindow(QMainWindow):
             if self.project.basement_enabled and depths and self.project.basement_height_m >= next(iter(depths)):
                 raise ValueError("Глубина пола подвала (db,факт) должна быть меньше глубины заложения подошвы (d)")
             self.project.foundations = foundations
+            self._refresh_pile_foundations()
             if self.project.basement_enabled:
                 self.calc_basement_depth.setText(str(self.project.basement_height_m))
             else:
@@ -1645,28 +2125,41 @@ class MainWindow(QMainWindow):
         except (ValueError, InvalidOperation) as exc:
             raise ValueError(f"Проверьте исходные данные: {exc}") from exc
 
-    def _read_calculation_settings(self) -> dict:
-        target_soil_text = self.pile_target_soil.text().strip()
-        target_soil = int(target_soil_text) if target_soil_text else None
+    def _read_calculation_settings(self, *, pile_mode=None) -> dict:
         pile_gamma_c = Decimal(self.pile_gamma_c.text().strip().replace(",", "."))
         pile_side_m = Decimal(self.pile_side_m.text().strip().replace(",", "."))
         pile_length_m = Decimal(self.pile_length_m.text().strip().replace(",", "."))
-        pile_max_length_m = Decimal(self.pile_max_length_m.text().strip().replace(",", "."))
         pile_length_step_m = Decimal(self.pile_length_step_m.text().strip().replace(",", "."))
-        pile_cap_unit_weight_kn_m3 = Decimal(self.pile_cap_unit_weight_kn_m3.text().strip().replace(",", "."))
-        pile_cap_weight_factor_i = Decimal(self.pile_cap_weight_factor_i.text().strip().replace(",", "."))
-        pile_backfill_weight_factor_i = Decimal(self.pile_backfill_weight_factor_i.text().strip().replace(",", "."))
-        pile_self_weight_factor_i = Decimal(self.pile_self_weight_factor_i.text().strip().replace(",", "."))
-        pile_gamma_n = Decimal(self.pile_gamma_n.text().strip().replace(",", "."))
+        pile_spacing_m = Decimal(self.pile_spacing_m.text().strip().replace(",", "."))
+        pile_hc_text = self.pile_hc_m.text().strip().replace(",", ".")
+        if pile_hc_text:
+            try:
+                pile_hc = Decimal(pile_hc_text)
+            except InvalidOperation as exc:
+                raise ValueError("Принятая Hc для осадки свай должна быть положительным конечным числом") from exc
+            if not pile_hc.is_finite() or pile_hc <= 0:
+                raise ValueError("Принятая Hc для осадки свай должна быть положительным конечным числом")
+            pile_hc_text = str(pile_hc)
+        if not all(value.is_finite() for value in (pile_gamma_c, pile_side_m, pile_length_m, pile_length_step_m, pile_spacing_m)):
+            raise ValueError("Параметры свай должны быть конечными числами")
         if pile_gamma_c <= 0:
             raise ValueError("Коэффициент условий работы сваи (γc) должен быть положительным")
         if pile_side_m <= 0 or pile_length_m < 6:
             raise ValueError("Сторона сваи должна быть положительной, длина — не менее 6 м")
-        if pile_max_length_m < pile_length_m or pile_max_length_m > 12 or pile_length_step_m <= 0:
-            raise ValueError("Длина сваи должна быть в диапазоне 6–12 м, а шаг — положительным")
-        if (pile_cap_unit_weight_kn_m3 <= 0 or pile_cap_weight_factor_i <= 0 or
-                pile_backfill_weight_factor_i <= 0 or pile_self_weight_factor_i <= 0 or pile_gamma_n < 1):
-            raise ValueError("Вес и его коэффициенты должны быть положительными, γn — не меньше 1")
+        if pile_spacing_m < 3 * pile_side_m:
+            raise ValueError("Расстояние между осями свай должно быть не меньше 3d")
+        if pile_length_step_m <= 0:
+            raise ValueError("Шаг подбора длины сваи должен быть положительным")
+        mode = pile_mode or self.pile_settlement_stress_mode.currentData()
+        concrete_text = self.pile_concrete_unit_weight_kn_m3.text().strip().replace(",", ".")
+        if mode == MODE_MASS:
+            try:
+                concrete = Decimal(concrete_text)
+            except InvalidOperation as exc:
+                raise ValueError("Укажите положительный конечный удельный вес железобетона") from exc
+            if not concrete.is_finite() or concrete <= 0:
+                raise ValueError("Удельный вес железобетона должен быть положительным конечным числом")
+            concrete_text = str(concrete)
         return {
             "foundation": self.calc_foundation.value(), "combination": self.calc_combination.currentData(),
             "rigid": self.calc_rigid.currentData(), "ratio": self.calc_ratio.text().strip(),
@@ -1686,19 +2179,15 @@ class MainWindow(QMainWindow):
             "pile_gamma_c": str(pile_gamma_c),
             "pile_type": self.pile_type.currentData(),
             "pile_capacity_method": self.pile_capacity_method.currentData(),
-            "pile_target_soil_number": target_soil,
             "pile_side_m": str(pile_side_m),
             "pile_length_m": str(pile_length_m),
-            "pile_max_length_m": str(pile_max_length_m),
             "pile_length_step_m": str(pile_length_step_m),
-            "pile_cap_unit_weight_kn_m3": str(pile_cap_unit_weight_kn_m3),
-            "pile_cap_weight_factor_i": str(pile_cap_weight_factor_i),
-            "pile_backfill_weight_factor_i": str(pile_backfill_weight_factor_i),
-            "pile_self_weight_factor_i": str(pile_self_weight_factor_i),
-            "pile_gamma_n": str(pile_gamma_n),
-            "pile_design_loads": {str(combination): {symbol: self.pile_design_fields[(combination, symbol)].text().strip()
-                                                    for symbol in ("N", "M", "Mx", "T")}
-                                  for combination in (1, 2)},
+            "pile_spacing_m": str(pile_spacing_m),
+            "pile_hc_m": pile_hc_text,
+            "pile_settlement_stress_mode": mode,
+            "pile_concrete_unit_weight_kn_m3": concrete_text,
+            "pile_current_foundation": self.pile_foundation.currentData(),
+            "pile_selected_foundations": sorted(self._pile_selected_numbers),
             "geology_import_source": self.project.calculation_settings.get("geology_import_source", ""),
             "geology_import_confirmed": self.geology_confirmed.isChecked(),
         }
@@ -1766,20 +2255,22 @@ class MainWindow(QMainWindow):
         self.pile_gamma_c.setText(str(settings.get("pile_gamma_c", "1.2")))
         self.pile_type.setCurrentIndex(max(0, self.pile_type.findData(settings.get("pile_type", "driven_hanging"))))
         self.pile_capacity_method.setCurrentIndex(max(0, self.pile_capacity_method.findData(settings.get("pile_capacity_method", "tables"))))
-        self.pile_target_soil.setText("" if settings.get("pile_target_soil_number") is None else str(settings["pile_target_soil_number"]))
         self.pile_side_m.setText(str(settings.get("pile_side_m", "0.3")))
         self.pile_length_m.setText(str(settings.get("pile_length_m", "6")))
-        self.pile_max_length_m.setText(str(settings.get("pile_max_length_m", "12")))
         self.pile_length_step_m.setText(str(settings.get("pile_length_step_m", "1")))
-        self.pile_cap_unit_weight_kn_m3.setText(str(settings.get("pile_cap_unit_weight_kn_m3", "25")))
-        self.pile_cap_weight_factor_i.setText(str(settings.get("pile_cap_weight_factor_i", "1.1")))
-        self.pile_backfill_weight_factor_i.setText(str(settings.get("pile_backfill_weight_factor_i", "1.15")))
-        self.pile_self_weight_factor_i.setText(str(settings.get("pile_self_weight_factor_i", "1.1")))
-        self.pile_gamma_n.setText(str(settings.get("pile_gamma_n", "1")))
-        for combination in (1, 2):
-            values = settings.get("pile_design_loads", {}).get(str(combination), {})
-            for symbol in ("N", "M", "Mx", "T"):
-                self.pile_design_fields[(combination, symbol)].setText(values.get(symbol, ""))
+        self.pile_spacing_m.setText(str(settings.get("pile_spacing_m", "1")))
+        self.pile_hc_m.setText(str(settings.get("pile_hc_m") or ""))
+        mode = settlement_mode(settings)
+        self.pile_settlement_stress_mode.setCurrentIndex(self.pile_settlement_stress_mode.findData(mode))
+        self.pile_concrete_unit_weight_kn_m3.setText(str(settings.get("pile_concrete_unit_weight_kn_m3", "25")))
+        self._pile_settlement_mode_changed()
+        previous_pile_numbers = {run["snapshot"].get("foundation_number")
+                                 for run in p.calculation_runs.values() if run.get("kind") == "pile"}
+        self._pile_selected_numbers = set(settings.get("pile_selected_foundations", previous_pile_numbers))
+        self._refresh_pile_foundations()
+        saved_number = settings.get("pile_current_foundation")
+        if self.pile_foundation.findData(saved_number) >= 0:
+            self.pile_foundation.setCurrentIndex(self.pile_foundation.findData(saved_number))
         imported = bool(settings.get("geology_import_source"))
         self.geology_confirmed.setEnabled(imported)
         self.geology_confirmed.setChecked(imported and bool(settings.get("geology_import_confirmed", False)))
@@ -1810,19 +2301,11 @@ class MainWindow(QMainWindow):
         self._show_loads()
         self._toggle_basement(p.basement_enabled)
         self._refresh_report_runs()
-        pile_runs = [(key, run) for key, run in p.calculation_runs.items() if run.get("kind") == "pile"]
-        if pile_runs:
-            key, run = sorted(pile_runs)[-1]
-            data = run["snapshot"]
-            if data.get("pile"):
-                self.pile_result.setPlainText(f"Сохранённый расчёт {key}: {len(data['layout'])} свай длиной {data['pile']['length_m']} м, Fd = {data['pile']['Fd_kn']} кН. Подробности сохранены в проекте.")
-            else:
-                self.pile_result.setPlainText(f"Сохранённый старый расчёт {key}: Fd = {data['Fd_kn']} кН. Для отчёта нужен новый расчёт куста.")
-        else:
-            self.pile_result.clear()
+        self._show_pile_result(self.pile_foundation.currentData())
         calculation_snapshot = p.calculation_snapshot or {}
+        self._refresh_settlement_runs(calculation_snapshot.get("load_key"))
         self._show_r_parameters(calculation_snapshot.get("inputs", {}).get("R_parameters", []))
-        for name in ("project_status", "preliminary_status", "calculation_status", "report_status"):
+        for name in ("project_status", "preliminary_status", "calculation_status", "report_status", "pile_status"):
             if hasattr(self, name):
                 getattr(self, name).setVisible(False)
 
@@ -1951,6 +2434,7 @@ class MainWindow(QMainWindow):
             self.project.calculation_snapshot = snapshot
             self.project.calculation_runs[result.load_key] = {"snapshot": snapshot, "settings": dict(raw)}
             self._refresh_report_runs()
+            self._refresh_settlement_runs(result.load_key)
             self._capture_catalog_snapshot()
             p = result.pressure
             lines = [f"Фундамент №{result.foundation_number}; сочетание нагрузок {result.combination}",
@@ -1961,7 +2445,7 @@ class MainWindow(QMainWindow):
                      f"отрыв подошвы: {'да' if p.uplift else 'нет'}",
                      f"Коэффициент условий работы грунта (γc1)={result.working_conditions.gamma_c1}; "
                      f"коэффициент условий работы сооружения (γc2)={result.working_conditions.gamma_c2}: {result.working_conditions.category}",
-                     f"Дополнительное давление на основание (p0) = {result.net_pressure.value:.3f} кПа"]
+                     f"Дополнительное давление (p0) = {result.net_pressure.value:.3f} кПа — справочно; σzp считается от полного p"]
             if options.basement_depth.to("m").value:
                 lines.append(
                     f"Подвал: приведённая глубина заложения (d1)={result.inputs['d1']['value']} м; "
@@ -1974,9 +2458,12 @@ class MainWindow(QMainWindow):
                     f"условие pкрай≤1,2R: {'да' if p.edge_limit_ok else 'нет'}"
                 )
             if result.hc and result.settlement:
+                settlement_text = (f"осадка фундамента (s)={result.settlement.total.to('mm').value:.2f} мм"
+                                   if result.settlement.total.value >= 0 else
+                                   f"алгебраическая сумма {result.settlement.total.to('mm').value:.2f} мм не принята как осадка")
                 lines.append(
                     f"Глубина сжимаемой толщи (Hc)={result.hc.depth.value:.3f} м по условию "
-                    f"σzp≤{result.hc.threshold}·σzg; осадка фундамента (s)={result.settlement.total.to('mm').value:.2f} мм"
+                    f"σzp≤{result.hc.threshold}·σzg; " + settlement_text
                 )
                 lines.append(f"Элементарных слоёв: {len(result.settlement.layers)}")
             lines.extend(("", "Формулы и источники:"))
@@ -2084,6 +2571,19 @@ class MainWindow(QMainWindow):
                 return None
         return target
 
+    def _export_pz_word(self):
+        try:
+            self._forms_to_project()
+            path = self._report_target("docx")
+            if path is None:
+                return
+            self._set_inline_status(self.report_status, "Формирую единую ПЗ Word…", "busy")
+            export_pz_word(self.project, path)
+            self._set_inline_status(self.report_status, f"✓ Единая ПЗ сохранена: {path.name}", "success", str(path))
+        except Exception as exc:
+            self._set_inline_status(self.report_status, f"ПЗ не сохранена: {exc}", "error")
+            QMessageBox.warning(self, "Не удалось создать ПЗ", str(exc))
+
     def _export_word(self):
         try:
             self._set_inline_status(self.report_status, "Сохраняю отчёт Word…", "busy")
@@ -2093,8 +2593,12 @@ class MainWindow(QMainWindow):
             self._set_inline_status(self.report_status, "Сохраняю отчёт Word…", "busy")
             selected = self.report_run_combo.currentData()
             run = self.project.calculation_runs.get(selected)
-            if run and run.get("kind") == "pile":
-                export_pile_word(self.project, run["snapshot"], path)
+            if selected == "all_piles":
+                export_pile_word(self.project, self._pile_report_snapshots(), path)
+            elif run and run.get("kind") == "pile":
+                if run.get("last_error"):
+                    raise ValueError(f"Последняя попытка свайного расчёта не выполнена: {run['last_error']}")
+                export_pile_word(self._project_for_pile_run(run), run["snapshot"], path)
             else:
                 export_word(self._project_for_report(), path, preset=self.report_preset.currentData())
             self.statusBar().showMessage(f"Word сохранён: {path}", 8000)
@@ -2114,8 +2618,12 @@ class MainWindow(QMainWindow):
             self._set_inline_status(self.report_status, "Сохраняю отчёт Excel…", "busy")
             selected = self.report_run_combo.currentData()
             run = self.project.calculation_runs.get(selected)
-            if run and run.get("kind") == "pile":
-                export_pile_excel(self.project, run["snapshot"], path)
+            if selected == "all_piles":
+                export_pile_excel(self.project, self._pile_report_snapshots(), path)
+            elif run and run.get("kind") == "pile":
+                if run.get("last_error"):
+                    raise ValueError(f"Последняя попытка свайного расчёта не выполнена: {run['last_error']}")
+                export_pile_excel(self._project_for_pile_run(run), run["snapshot"], path)
             else:
                 export_excel(self._project_for_report(), path, preset=self.report_preset.currentData())
             self.statusBar().showMessage(f"Excel сохранён: {path}", 8000)
@@ -2125,6 +2633,26 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._set_inline_status(self.report_status, f"Отчёт Excel не сохранён: {exc}", "error")
             QMessageBox.warning(self, "Не удалось создать Excel", str(exc))
+
+    def _pile_report_snapshots(self) -> list[dict]:
+        numbers = self.project.calculation_settings.get("pile_selected_foundations", [])
+        if not numbers:
+            raise ValueError("Отметьте свайные фундаменты для общего отчёта")
+        snapshots, errors = [], []
+        for number in sorted(numbers):
+            run = self.project.calculation_runs.get(self._current_pile_key(number), {})
+            snapshot = run.get("snapshot", {})
+            if not snapshot.get("pile"):
+                errors.append(f"№{number}: расчёт свайного куста отсутствует")
+            elif run.get("last_error"):
+                errors.append(f"№{number}: последняя попытка расчёта не выполнена")
+            elif not pile_snapshot_is_current(self.project, snapshot):
+                errors.append(f"№{number}: требуется пересчёт")
+            else:
+                snapshots.append(snapshot)
+        if errors:
+            raise ValueError("Общий свайный отчёт не сформирован. " + "; ".join(errors))
+        return snapshots
 
     def _export_catalog(self, extension: str):
         kind = self.catalog_kind.currentData()

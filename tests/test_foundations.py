@@ -45,6 +45,16 @@ class UnitsTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_previous_shallow_stress_method_requires_recalculation(self):
+        project = Project("Старая методика")
+        project.calculation_snapshot = {"R": {"value": "1", "unit": "kPa"},
+                                        "pressure": {"mean": {"value": "1", "unit": "kPa"}},
+                                        "input_hash": input_fingerprint(project, calculation_method=None)}
+        self.assertNotEqual(project.calculation_snapshot["input_hash"], input_fingerprint(project))
+        from oif.reports.common import require_snapshot
+        with self.assertRaisesRegex(ReportError, "повторно"):
+            require_snapshot(project)
+
     def test_project_workspace_is_named_by_object_and_profile(self):
         folder, project_file = project_workspace_paths("/tmp", "Цех: 18", "Рената/2")
         self.assertEqual(folder.name, "Цех_ 18 — Рената_2")
@@ -318,7 +328,9 @@ class ResistanceTests(unittest.TestCase):
             rounded_result = ShallowFoundationCalculator(catalog).calculate(rounded_project, 3, options)
             self.assertGreater(rounded_result.pressure.mean.value, result.pressure.mean.value)
             self.assertIn("1 тс = 10 кН", rounded_result.warnings[0])
-            self.assertEqual(result.as_snapshot()["formulas"]["s"], "Σ 0,8·σzp,i·hi/Ei")
+            self.assertEqual(result.as_snapshot()["formulas"]["s"], "Σ 0,8·(σzp,i ср−σzy,i ср)·hi/Ei")
+            self.assertEqual(result.settlement.layers[0].sigma_zp_top, result.pressure.mean)
+            self.assertNotEqual(result.settlement.layers[0].sigma_zp_top, result.net_pressure)
             self.assertIn("moment_basis", result.as_snapshot()["inputs"])
             automatic = ShallowFoundationCalculator(catalog).calculate(
                 project, 3, ShallowOptions(**{**options.__dict__, "gamma_below_base": None}))
@@ -371,14 +383,15 @@ class ResistanceTests(unittest.TestCase):
             ]
             settlement_header = next(values for values in settlement_rows if values[0] == "Вид грунта")
             self.assertEqual(settlement_header[1:6], ["zᵢ, м", "hᵢ, м", "ξ = 2z/b", "α", "σzp,i, кПа"])
-            self.assertEqual(settlement_header[-3:], ["σzg,i, кПа", "Eᵢ, МПа", "Δsᵢ, мм"])
+            self.assertEqual(settlement_header[-3:], ["σzg,i, кПа", "0,5·σzg,i, кПа", "Eᵢ, МПа"])
+            self.assertTrue(any(values[:4] == ["Грунт", "zверх, м", "zниз, м", "Δsᵢ, мм"] for values in settlement_rows))
             self.assertTrue(any(isinstance(values[10], (int, float)) for values in settlement_rows))
             document_text = "\n".join(p.text for p in Document(docx).paragraphs) + "\n".join(c.text for t in Document(docx).tables for row in t.rows for c in row.cells)
             self.assertIn("382.456", document_text)
             self.assertIn("Коэффициенты и величины формулы R", document_text)
             self.assertIn("Формула или источник", document_text)
             self.assertIn("ρd = ρII / (1 + W)", document_text)
-            self.assertIn("Δsᵢ = 0,8·σzp,i·hᵢ/Eᵢ", document_text)
+            self.assertIn("Δsᵢ = 0,8·(σzp,i ср − σzy,i ср)·hᵢ/Eᵢ", document_text)
             restored.report_settings = {"sections": ["input"]}
             brief_docx = Path(directory) / "input-only.docx"
             brief_xlsx = Path(directory) / "input-only.xlsx"
@@ -395,6 +408,22 @@ class ResistanceTests(unittest.TestCase):
 
 
 class SettlementTests(unittest.TestCase):
+    def test_excel_full_pressure_and_stress_difference_match_source_row(self):
+        # Расчет (3).xlsx, «Фундамент 1»: F4=192, G4=196,
+        # K4=75.396, H4=72.38016, I4=64.00008, J4=131.99992.
+        result = calculate_settlement(
+            kind=FoundationKind.PAD, width=Quantity.of("4.8", "m"), length=Quantity.of("4.8", "m"),
+            pressure=Quantity.of(200, "kPa"), base_depth=Quantity.of("2.7", "m"),
+            h_c=Quantity.of("0.96", "m"), soils=[SettlementSoilLayer(39, Decimal(0), Decimal(20), Quantity.of(10, "MPa"))],
+            step_fraction=Decimal("0.2"), use_stress_difference=True,
+            geostatic_stress_at=lambda depth: Quantity(depth.to("m").value * Decimal("20.6"), "kPa"))
+        layer = result.layers[0]
+        self.assertEqual(layer.sigma_zp_top.value, Decimal(200))
+        self.assertEqual(layer.sigma_zp_bottom.value, Decimal(192))
+        self.assertEqual(layer.sigma_zy_bottom.value, Decimal("72.38016"))
+        self.assertEqual(layer.stress_difference.value, Decimal("131.99992"))
+        self.assertEqual(result.total.value, Decimal("0.010137593856"))
+
     def test_alpha_nodes_and_no_extrapolation(self):
         self.assertEqual(alpha(Decimal("0.4"), FoundationKind.PAD, eta=Decimal(1)), Decimal("0.960"))
         self.assertEqual(alpha(Decimal("0.4"), FoundationKind.STRIP), Decimal("0.977"))
@@ -446,6 +475,8 @@ class SettlementTests(unittest.TestCase):
         crossing = find_hc(profile=Profile.LECTURE_HC_02, mode=HcSearchMode.LINEAR_CROSSING, **args)
         self.assertGreater(study.depth.value, sp.depth.value)
         self.assertLessEqual(crossing.depth.value, study.depth.value)
+        self.assertEqual(crossing.depth, study.depth)
+        self.assertEqual(crossing.mode, HcSearchMode.FIRST_GRID_POINT)
         self.assertEqual(study.threshold, Decimal("0.2"))
 
     def test_weak_layer_is_selected_from_modulus(self):
@@ -455,7 +486,7 @@ class SettlementTests(unittest.TestCase):
         result = find_hc(layers=[StressLayer(29, Decimal(0), Decimal(3), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa")), StressLayer(40, Decimal(3), Decimal(5), Quantity.of(20, "kN/m3"), modulus=Quantity.of(5, "MPa")), StressLayer(81, Decimal(5), Decimal(20), Quantity.of(20, "kN/m3"), modulus=Quantity.of(10, "MPa"))], **args)
         self.assertEqual(result.depth.value, Decimal(4))
 
-    def test_hc_uses_02_crossing_inside_weak_layer_before_its_bottom(self):
+    def test_hc_keeps_the_whole_weak_layer_when_crossing_is_inside_its_last_cell(self):
         layers = [
             StressLayer(29, Decimal(0), Decimal("0.5"), Quantity.of(18, "kN/m3"), modulus=Quantity.of(20, "MPa")),
             StressLayer(40, Decimal("0.5"), Decimal(1), Quantity.of(18, "kN/m3"), modulus=Quantity.of(5, "MPa")),
@@ -467,9 +498,8 @@ class SettlementTests(unittest.TestCase):
             pressure=Quantity.of("6.051344743", "kPa"), base_depth=Quantity.of(0, "m"),
             layers=layers, groundwater_m=None, grid_step=Quantity.of("0.4", "m"),
         )
-        self.assertEqual(result.boundary_rule, "stress")
-        self.assertGreater(result.depth.value, Decimal("0.8"))
-        self.assertLess(result.depth.value, Decimal(1))
+        self.assertEqual(result.boundary_rule, "weak_layer_bottom")
+        self.assertEqual(result.depth.value, Decimal(1))
         self.assertEqual(result.threshold, Decimal("0.2"))
 
 

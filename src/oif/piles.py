@@ -7,7 +7,7 @@
 """
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from .catalog import Catalog
 from .domain import Project
@@ -230,8 +230,14 @@ def driven_hanging_pile_capacity(project: Project, catalog: Catalog, foundation_
     if foundation is None or foundation.depth is None:
         raise PileInputError("Нужна глубина ростверка из фундамента мелкого заложения")
     cap_depth = foundation.depth.to("m").value
-    side, length = settings.side_m, settings.length_m
-    if side <= 0 or length < 6 or cap_depth < 0 or settings.gamma_c <= 0:
+    try:
+        side, length, gamma_c = (Decimal(str(value).replace(",", ".")) for value in
+                                (settings.side_m, settings.length_m, settings.gamma_c))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise PileInputError("Неверные числовые настройки сваи") from exc
+    if any(not value.is_finite() for value in (side, length, gamma_c)):
+        raise PileInputError("Размеры сваи и γc должны быть конечными числами")
+    if side <= 0 or length < 6 or cap_depth < 0 or gamma_c <= 0:
         raise PileInputError("Сечение должно быть положительным, длина сваи — не менее 6 м")
     if settings.installation != "забивка сплошной сваи молотом без выемки грунта":
         raise PileInputError("Для другого способа погружения нужны коэффициенты таблицы 7.4")
@@ -255,6 +261,8 @@ def driven_hanging_pile_capacity(project: Project, catalog: Catalog, foundation_
         return record["data"], effective
 
     layers = sorted(project.layers, key=lambda x: x.top_m)
+    if any(right.top_m < left.bottom_m for left, right in zip(layers, layers[1:])):
+        raise PileInputError("В геологическом разрезе есть пересечение слоёв")
     current = cap_depth
     segments = []
     while current < tip:
@@ -280,6 +288,6 @@ def driven_hanging_pile_capacity(project: Project, catalog: Catalog, foundation_
     perimeter = 4 * side
     tip_force = r * area * settings.gamma_r_tip
     shaft_force = perimeter * sum((item["fi_hi_kn_m"] for item in segments), Decimal(0)) * settings.gamma_r_shaft
-    return PileCapacityResult(settings.gamma_c * (tip_force + shaft_force),
+    return PileCapacityResult(gamma_c * (tip_force + shaft_force),
                               tip_force, shaft_force, tip, r, bearing.soil_number,
-                              effective_tip_number, area, perimeter, tuple(segments), settings.gamma_c)
+                              effective_tip_number, area, perimeter, tuple(segments), gamma_c)

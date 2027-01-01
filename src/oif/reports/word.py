@@ -4,20 +4,26 @@ from pathlib import Path
 from decimal import Decimal
 
 from docx import Document
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Cm, Inches, Pt, RGBColor
 
 from ..domain import Project
-from .common import display_quantity, geology_text, included_sections, require_snapshot
+from ..settlement_table import SETTLEMENT_TABLE_HEADERS, SETTLEMENT_TABLE_WORD_WIDTHS, SettlementTableError, format_settlement_cell, settlement_table_rows
+from .common import ReportError, display_quantity, geology_text, included_sections, require_snapshot
 
 
-def _table(document: Document, headings: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
+def _table(document: Document, headings: tuple[str, ...], rows: list[tuple[str, ...]], *, widths: tuple[float, ...] | None = None, font_size: float | None = None) -> None:
     table = document.add_table(rows=1, cols=len(headings))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    if widths:
+        table.autofit = False
+        for column, width in zip(table.columns, widths):
+            column.width = Cm(width)
     for cell, value in zip(table.rows[0].cells, headings):
         cell.text = value
         cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
@@ -40,6 +46,14 @@ def _table(document: Document, headings: tuple[str, ...], rows: list[tuple[str, 
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             for paragraph in cell.paragraphs:
                 paragraph.paragraph_format.space_after = Pt(0)
+    for row in table.rows:
+        for index, cell in enumerate(row.cells):
+            if widths:
+                cell.width = Cm(widths[index])
+            if font_size is not None:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        run.font.size = Pt(font_size)
 
 
 def _short(value, places: int = 5) -> str:
@@ -143,7 +157,7 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
     document.add_paragraph(f"Профиль проекта: {project.profile_name}")
     document.add_paragraph(f"Фундамент №{snapshot['foundation_number']}; сочетание нагрузок {snapshot['combination']}")
     profile_name = "учебный, Hc по 0,2σzg" if project.profile.value == "lecture_hc_02" else "Hc по критерию СП, 0,5σzg"
-    document.add_paragraph(f"Вариант: {profile_name}. Осадка вычислена по лекции №5, по формуле с Ei.")
+    document.add_paragraph(f"Вариант: {profile_name}. Расчёт осадки выполнен по согласованному алгоритму Excel, по разности средних напряжений с Eᵢ.")
     if "input" in sections:
         section("Исходные данные")
         inputs = snapshot.get("inputs", {})
@@ -226,6 +240,9 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
             ("Глубина сжимаемой толщи (Hc)", display_quantity(snapshot["hc"]["depth"]) if snapshot.get("hc") else "не определено", _hc_rule(snapshot.get("hc"))),
             ("Осадка (s)", display_quantity(snapshot["settlement"]["total"], 4) if snapshot.get("settlement") else "не определена", snapshot.get("formulas", {}).get("s", "—")),
         ])
+        settlement = snapshot.get("settlement") or {}
+        if settlement and settlement.get("total") is None:
+            document.add_paragraph("Итоговая осадка не принята. " + settlement.get("reason", ""))
     if "pressure" in sections:
         section("Давление и эксцентриситет")
         p = snapshot["pressure"]
@@ -239,24 +256,62 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
             ("Условие pmax ≤ 1,2R", "не проверялось" if p["edge_limit_ok"] is None else "выполнено" if p["edge_limit_ok"] else "не выполнено", "pmax ≤ 1,2R"),
         ])
     if "settlement" in sections and snapshot.get("settlement"):
+        try:
+            table_rows = settlement_table_rows(snapshot)
+        except SettlementTableError as exc:
+            raise ReportError(str(exc)) from exc
+        landscape = document.add_section(WD_SECTION.NEW_PAGE)
+        landscape.orientation = WD_ORIENT.LANDSCAPE
+        landscape.page_width = Cm(29.7)
+        landscape.page_height = Cm(21)
+        landscape.left_margin = landscape.right_margin = Cm(1.5)
+        landscape.top_margin = landscape.bottom_margin = Cm(1.5)
         section("Послойный расчёт осадки")
         document.add_paragraph(
             f"Hc = {display_quantity(snapshot['hc']['depth'])}; "
-            f"граница: {_hc_rule(snapshot['hc'])}."
+            f"граница: {_hc_rule(snapshot['hc'])}. z отсчитывается от подошвы. "
+            "Средние напряжения относятся к слою над соответствующей границей."
         )
-        rows = []
-        for index, layer in enumerate(snapshot["settlement"]["layers"], 1):
-            height = Decimal(layer["bottom_m"]) - Decimal(layer["top_m"])
-            rows.append((
-                str(index),
-                str(layer["soil"]),
-                f"{layer['top_m']}–{layer['bottom_m']} м\nhᵢ = {height} м\nhᵢ = zниз − zверх",
-                f"αᵢ = {layer['alpha']}\nαᵢ = (αверх + αниз)/2\nξ = 2z/b",
-                f"{display_quantity(layer['sigma_zp'])}\nσzp,i = (σzp,верх + σzp,низ)/2\nσzp = α·p0",
-                f"{display_quantity(layer['modulus'])}\nиз таблицы грунта",
-                f"{display_quantity(layer['settlement'], 5)}\nΔsᵢ = 0,8·σzp,i·hᵢ/Eᵢ",
-            ))
-        _table(document, ("№", "Грунт", "Слой и hᵢ", "αᵢ и ξ", "σzp,i", "Eᵢ", "Δsᵢ"), rows)
+        document.add_paragraph(
+            "σzp(z) = α(z)·p, где p = " + display_quantity(snapshot["pressure"]["mean"])
+            + " — полное среднее давление под подошвой. σzy(z) = α(z)·σzg(z), "
+            "где σzg(z) — природное напряжение на соответствующей глубине. "
+            "p0 = p − σzg,0 = " + display_quantity(snapshot.get("net_pressure"))
+            + " приведено справочно; в σzp оно не используется."
+        )
+        _table(document, SETTLEMENT_TABLE_HEADERS, [
+            tuple(format_settlement_cell(value, column) for column, value in enumerate(row))
+            for row in table_rows
+        ], widths=SETTLEMENT_TABLE_WORD_WIDTHS, font_size=8.5)
+        document.add_paragraph(
+            "На подошве hᵢ = 0; средние напряжения по слою отсутствуют. "
+            "На геологической границе вид грунта и Eᵢ относятся к расположенному выше элементарному слою."
+        )
+        document.add_heading("Вклад слоёв в осадку", 2)
+        document.add_paragraph("Δsᵢ = 0,8·(σzp,i ср − σzy,i ср)·hᵢ/Eᵢ; s = ΣΔsᵢ. "
+                               "Используются средние напряжения по слою; напряжения и Eᵢ приводятся к одним единицам. "
+                               "Вклады слоёв и итог взяты из сохранённого расчёта.")
+        _table(document, ("Грунт", "zверх, м", "zниз, м", "Δsᵢ, мм"), [
+            (f"ИГЭ-{layer['soil']}", _short(layer["z_top_m"], 3), _short(layer["z_bottom_m"], 3),
+             _short(Decimal(layer["settlement"]["value"]) * 1000, 3))
+            for layer in snapshot["settlement"]["layers"]
+        ], widths=(3, 3, 3, 4), font_size=9)
+        settlement = snapshot["settlement"]
+        if settlement.get("total") is None:
+            raw_total = settlement.get("raw_total")
+            if raw_total is not None:
+                document.add_paragraph("Алгебраическая сумма ΣΔsᵢ: " + display_quantity(raw_total, 6)
+                                       + ". Значение не принято как итоговая осадка.")
+            if settlement.get("reason"):
+                document.add_paragraph(str(settlement["reason"]))
+        document.add_paragraph("Итого осадка: " + display_quantity(snapshot["settlement"]["total"], 5))
+        if any(name in sections for name in ("trace", "warnings", "sources")):
+            portrait = document.add_section(WD_SECTION.NEW_PAGE)
+            portrait.orientation = WD_ORIENT.PORTRAIT
+            portrait.page_width = Inches(8.5)
+            portrait.page_height = Inches(11)
+            portrait.top_margin = portrait.bottom_margin = Inches(0.8)
+            portrait.left_margin = portrait.right_margin = Inches(0.9)
     if "trace" in sections:
         section("Формулы и подстановки")
         parameters = snapshot.get("inputs", {}).get("R_parameters", [])
@@ -267,12 +322,17 @@ def export_word(project: Project, path: str | Path, *, preset: str = "full") -> 
                 for item in parameters
             ])
         for key, formula in snapshot.get("formulas", {}).items():
-            document.add_paragraph(f"{key} = {formula}")
+            label = "p0 (справочно; в σzp не используется)" if key == "p0" else key
+            document.add_paragraph(f"{label} = {formula}")
             if key in snapshot.get("substitutions", {}):
-                document.add_paragraph(f"Подстановка: {snapshot['substitutions'][key]}")
+                substitution_label = ("Подстановка (алгебраическая сумма, не принята как осадка)"
+                                      if key == "s" and snapshot.get("settlement") and snapshot["settlement"].get("total") is None
+                                      else "Подстановка")
+                document.add_paragraph(f"{substitution_label}: {snapshot['substitutions'][key]}")
         for key in ("p0", "Hc"):
             if key in snapshot.get("substitutions", {}):
-                document.add_paragraph(f"{key}: {snapshot['substitutions'][key]}")
+                label = "p0 (справочно; в σzp не используется)" if key == "p0" else key
+                document.add_paragraph(f"{label}: {snapshot['substitutions'][key]}")
         conditions = snapshot.get("working_conditions", {})
         document.add_paragraph(f"γc1={conditions.get('gamma_c1')}; γc2={conditions.get('gamma_c2')}; {conditions.get('category')}.")
     if "warnings" in sections and snapshot.get("warnings"):

@@ -40,6 +40,8 @@ def _alpha_at_row(row: tuple[Decimal, ...], kind: FoundationKind, eta: Decimal |
 
 
 def alpha(xi: Decimal, kind: FoundationKind, *, eta: Decimal | None = None) -> Decimal:
+    if not xi.is_finite() or (eta is not None and not eta.is_finite()):
+        raise AlphaSelectionError("ξ и η должны быть конечными числами")
     if xi < ROWS[0][0] or xi > ROWS[-1][0]:
         raise AlphaSelectionError("ξ вне таблицы 5.8 (0…12); экстраполяция запрещена")
     for row in ROWS:
