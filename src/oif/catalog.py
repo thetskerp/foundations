@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -61,6 +62,33 @@ class Catalog:
             )
             if result.rowcount != 1:
                 raise CatalogError("Для обновления встроенная запись не найдена")
+
+    def sync_builtins(self, records: Iterable[tuple[str, str, dict, str]]) -> None:
+        """Синхронизировать поставляемые записи одной атомарной транзакцией."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for kind, key, data, source in records:
+                if not kind or not key or not source:
+                    raise CatalogError("Не заполнены обязательные поля записи")
+                existing = db.execute(
+                    "SELECT data,version,source,builtin FROM catalog_records "
+                    "WHERE kind=? AND record_key=? ORDER BY version DESC LIMIT 1",
+                    (kind, key),
+                ).fetchone()
+                if existing is not None and not existing[3]:
+                    continue
+                if existing is not None and json.loads(existing[0]) == data and existing[2] == source:
+                    continue
+                encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                if existing is None:
+                    db.execute("INSERT INTO catalog_records VALUES (?,?,1,?,?,1)",
+                               (kind, key, encoded, source))
+                else:
+                    db.execute(
+                        "UPDATE catalog_records SET data=?,source=? "
+                        "WHERE kind=? AND record_key=? AND version=? AND builtin=1",
+                        (encoded, source, kind, key, existing[1]),
+                    )
 
     def get(self, kind: str, key: str, version: int | None = None) -> dict | None:
         query = "SELECT data,version,source,builtin FROM catalog_records WHERE kind=? AND record_key=?"

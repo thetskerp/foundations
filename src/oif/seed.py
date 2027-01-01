@@ -84,18 +84,12 @@ for _variant, _foundations in LOADS_18.items():
 
 
 def install_pilot_catalog(catalog: Catalog) -> None:
-    def install(kind: str, key: str, data: dict, source: str) -> None:
-        existing = catalog.get(kind, key)
-        if existing is None:
-            catalog.put(kind, key, 1, data, source, builtin=True)
-        elif existing["builtin"] and (existing["data"] != data or existing["source"] != source):
-            catalog.refresh_builtin(kind, key, existing["version"], data, source)
-
-    for number, data in SOILS.items():
-        install("soil", str(number), data, SOIL_SOURCES.get(number, SOIL_SOURCE))
+    records = [("soil", str(number), data, SOIL_SOURCES.get(number, SOIL_SOURCE))
+               for number, data in SOILS.items()]
     for number, scheme in SCHEMES.items():
         source = f"ЗАДАНИЕ на КР.pdf, табл. 2, схема {number}, рис. {number+25}"
-        install("scheme", str(number), scheme, source)
+        records.append(("scheme", str(number), scheme, source))
     for key, load in LOADS.items():
         number = load["scheme"]
-        install("load", key, load, f"ЗАДАНИЕ на КР.pdf, табл. 2, схема {number}, рис. {number+25}")
+        records.append(("load", key, load, f"ЗАДАНИЕ на КР.pdf, табл. 2, схема {number}, рис. {number+25}"))
+    catalog.sync_builtins(records)
